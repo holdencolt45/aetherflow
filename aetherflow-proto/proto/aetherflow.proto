@@ -1,0 +1,84 @@
+syntax = "proto3";
+package aetherflow.v1;
+
+message Envelope {
+  oneof msg {
+    Hello hello = 1;
+    Ping ping = 2;
+    Pong pong = 3;
+    Enter enter = 10;
+    Leave leave = 11;
+    MouseMove mouse_move = 20;
+    MouseButton mouse_button = 21;
+    Scroll scroll = 22;
+    Key key = 30;
+    ModifierState modifiers = 31;
+    ClipboardOffer clip_offer = 40;
+    ClipboardRequest clip_request = 41;
+    ClipboardChunk clip_chunk = 42;
+    Manifest manifest = 50;
+    FileOffer file_offer = 51;
+    FileRequest file_request = 52;
+    FileChunk file_chunk = 53;
+    FileDelete file_delete = 54;
+    FileRename file_rename = 55;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  string screen_name = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 stream_id = 5;
+}
+
+message Ping { uint64 ts = 1; }
+message Pong { uint64 ts = 1; }
+
+message Enter {
+  int32 x = 1;
+  int32 y = 2;
+  // Pixel size of the host screen that was crossed. The client scales
+  // motion by client_span/host_span so the cursor covers the same fraction
+  // of each screen. 0 means "unknown, do not scale."
+  int32 host_w = 3;
+  int32 host_h = 4;
+}
+message Leave {}
+
+message MouseMove { int32 dx = 1; int32 dy = 2; }
+message MouseButton { uint32 button = 1; bool down = 2; }
+message Scroll { int32 dx = 1; int32 dy = 2; }
+
+message Key { uint32 hid_usage = 1; bool down = 2; }
+message ModifierState { uint32 mask = 1; }
+
+message ClipboardOffer { bytes hash = 1; repeated string mimes = 2; }
+message ClipboardRequest { string mime = 1; }
+message ClipboardChunk { uint32 seq = 1; bytes data = 2; bool last = 3; }
+
+message Manifest { repeated ManifestEntry entries = 1; }
+message ManifestEntry {
+  string path = 1;
+  bytes hash = 2;
+  uint64 size = 3;
+  int64 mtime = 4;
+  bool deleted = 5;
+}
+
+message FileOffer {
+  string path = 1;
+  bytes hash = 2;
+  uint64 size = 3;
+  int64 mtime = 4;
+}
+message FileRequest { string path = 1; }
+message FileChunk {
+  string path = 1;
+  uint32 seq = 2;
+  bytes data = 3;
+  bool last = 4;
+}
+message FileDelete { string path = 1; }
+message FileRename { string from = 1; string to = 2; }

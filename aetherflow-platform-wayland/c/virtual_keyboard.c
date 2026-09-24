@@ -1,0 +1,186 @@
+#define _GNU_SOURCE
+#include "aether_wayland.h"
+#include <wayland-client.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include "protocol-vk-client.h"
+
+struct AetherVirtualKeyboard {
+    struct zwp_virtual_keyboard_v1 *keyboard;
+    struct wl_display *display;
+    struct xkb_state *xkb_state;
+    uint32_t last_depressed;
+};
+
+bool aether_keyboard_upload_keymap(AetherVirtualKeyboard *kb,
+                                   const uint8_t *data, uint32_t size);
+
+/**
+ * aether_keyboard_upload_default_keymap — generate and upload a standard
+ * "us" XKB keymap via libxkbcommon.
+ *
+ * zwp_virtual_keyboard_v1 REQUIRES a keymap to be uploaded before any
+ * key() event is sent (protocol violation otherwise) -- compositors don't
+ * necessarily reject the bad key() call outright, they can just silently
+ * leave the seat's input state broken (observed on Hyprland: virtual
+ * pointer motion sent *after* an un-keymapped key() event stopped moving
+ * the cursor at all, with no visible error). Every keyboard created by
+ * this driver gets a default US keymap automatically so callers can't
+ * forget this and quietly break unrelated input.
+ */
+static bool
+aether_keyboard_upload_default_keymap(AetherVirtualKeyboard *kb)
+{
+    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!xkb_ctx) return false;
+
+    struct xkb_rule_names names = {
+        .rules = NULL, .model = NULL, .layout = "us", .variant = NULL, .options = NULL,
+    };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(
+        xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap) {
+        xkb_context_unref(xkb_ctx);
+        return false;
+    }
+
+    char *keymap_str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    /* State holds its own ref. Hyprland does not derive Shift/Super from
+     * a virtual key() event — only from an explicit modifiers request.
+     * Track the keymap so each key can publish that mask. */
+    if (!kb->xkb_state)
+        kb->xkb_state = xkb_state_new(keymap);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(xkb_ctx);
+    if (!keymap_str) return false;
+
+    /* zwp_virtual_keyboard_v1.keymap wants the size to include the NUL
+     * terminator (matches how sway/wlroots clients typically do this). */
+    uint32_t size = (uint32_t)strlen(keymap_str) + 1;
+    bool ok = aether_keyboard_upload_keymap(kb, (const uint8_t *)keymap_str, size);
+    free(keymap_str);
+    return ok;
+}
+
+AetherVirtualKeyboard* aether_keyboard_create(AetherWaylandCtx *ctx)
+{
+    if (!ctx || !ctx->virtual_keyboard_mgr || !ctx->seat)
+        return NULL;
+
+    AetherVirtualKeyboard *kb = calloc(1, sizeof(*kb));
+    if (!kb)
+        return NULL;
+
+    kb->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(
+        ctx->virtual_keyboard_mgr, ctx->seat);
+
+    if (!kb->keyboard) {
+        free(kb);
+        return NULL;
+    }
+
+    kb->display = ctx->display;
+
+    if (!aether_keyboard_upload_default_keymap(kb)) {
+        /* Not fatal -- some xkbcommon environments may fail to compile a
+         * keymap (missing data files etc.), but callers who then send
+         * key() events without ever calling aether_keyboard_upload_keymap()
+         * themselves will hit the exact protocol violation this exists to
+         * prevent. Surface it loudly rather than pretending success. */
+        fprintf(stderr,
+            "aether_wayland: WARNING - failed to upload default keymap; "
+            "key() events will violate zwp_virtual_keyboard_v1 protocol "
+            "until aether_keyboard_upload_keymap() is called manually\n");
+    }
+
+    return kb;
+}
+
+void aether_keyboard_destroy(AetherVirtualKeyboard *kb)
+{
+    if (!kb) return;
+    if (kb->xkb_state)
+        xkb_state_unref(kb->xkb_state);
+    if (kb->keyboard)
+        zwp_virtual_keyboard_v1_destroy(kb->keyboard);
+    free(kb);
+}
+
+void aether_keyboard_key(AetherVirtualKeyboard *kb, uint32_t time, uint32_t key, bool pressed)
+{
+    if (!kb || !kb->keyboard) return;
+
+    /* XKB keycodes are evdev+8. Publish the mask before the key so a
+     * Shift+/ or Super bind sees the modifier already down. */
+    if (kb->xkb_state) {
+        xkb_state_update_key(kb->xkb_state, key + 8,
+            pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+        uint32_t depressed = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_DEPRESSED);
+        uint32_t latched = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_LATCHED);
+        uint32_t locked = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_LOCKED);
+        uint32_t group = xkb_state_serialize_layout(kb->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+        zwp_virtual_keyboard_v1_modifiers(kb->keyboard, depressed, latched, locked, group);
+        if (depressed != kb->last_depressed) {
+            fprintf(stderr, "aether_wayland: modifiers depressed=0x%x key=%u pressed=%d\n",
+                depressed, key, pressed ? 1 : 0);
+            kb->last_depressed = depressed;
+        }
+    }
+
+    uint32_t state = pressed ? 1 : 0;
+    zwp_virtual_keyboard_v1_key(kb->keyboard, time, key, state);
+    if (kb->display) wl_display_flush(kb->display);
+}
+
+/**
+ * Upload a keymap using a memfd.
+ *
+ * This is a production-grade implementation that:
+ *   1. Creates a memfd
+ *   2. Writes the provided keymap data to it
+ *   3. Uploads it via zwp_virtual_keyboard_v1_keymap()
+ */
+bool aether_keyboard_upload_keymap(AetherVirtualKeyboard *kb,
+                                   const uint8_t *data, uint32_t size)
+{
+    if (!kb || !kb->keyboard || !data || size == 0)
+        return false;
+
+    int fd = memfd_create("aether-keymap", MFD_CLOEXEC);
+    if (fd < 0)
+        return false;
+
+    if (ftruncate(fd, size) != 0) {
+        close(fd);
+        return false;
+    }
+
+    void *ptr = mmap(NULL, size, PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        close(fd);
+        return false;
+    }
+
+    memcpy(ptr, data, size);
+    munmap(ptr, size);
+
+    /* Format 1 = XKB keymap file. NOTE: protocol arg order is
+     * (format, fd, size) -- NOT (format, size, fd). Getting this backwards
+     * passes `size` where libwayland expects the fd, producing a bogus fd
+     * number that fails to dup() inside the marshal call. */
+    zwp_virtual_keyboard_v1_keymap(kb->keyboard, 1, fd, size);
+    /* IMPORTANT: libwayland doesn't dup() the fd until the request is
+     * actually written to the socket in wl_display_flush() -- closing it
+     * immediately after the marshal call (before any flush happens) can
+     * race and hand the compositor a bad fd. Flush synchronously first. */
+    if (kb->display) wl_display_flush(kb->display);
+    close(fd);
+
+    return true;
+}

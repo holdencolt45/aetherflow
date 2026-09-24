@@ -1,0 +1,17 @@
+[package]
+name = "aetherflow-sync"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aetherflow-proto = { workspace = true }
+aetherflow-core = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+notify = "6.1"
+blake3 = "1.5"
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+walkdir = "2"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AetherFlow
+Comment=Share keyboard and mouse with another computer
+Exec=aetherflow-gui
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;
+StartupNotify=true

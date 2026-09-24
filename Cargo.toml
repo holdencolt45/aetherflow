@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "aetherflow",
+    "aetherflow-core",
+    "aetherflow-platform",
+    "aetherflow-platform-macos",
+    "aetherflow-platform-wayland",
+    "aetherflow-platform-windows",
+    "aetherflow-proto",
+    "aetherflow-sync",
+    "aetherflow-gui",
+]
+
+[workspace.dependencies]
+# Common dependencies for all crates
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tokio-stream = "0.1"
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+thiserror = "1.0"
+bytes = "1.5"
+futures = "0.3"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+# Shared internal crates
+aetherflow-proto = { path = "aetherflow-proto" }
+aetherflow-core = { path = "aetherflow-core" }
+aetherflow-platform = { path = "aetherflow-platform" }
+aetherflow-platform-wayland = { path = "aetherflow-platform-wayland" }
+aetherflow-platform-macos = { path = "aetherflow-platform-macos" }
+aetherflow-platform-windows = { path = "aetherflow-platform-windows" }
+aetherflow-sync = { path = "aetherflow-sync" }

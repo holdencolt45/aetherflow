@@ -1,0 +1,840 @@
+//! Wayland/wlroots input driver — C + libwayland backend.
+//!
+//! This crate wraps the AetherWayland C driver (in `c/`) which speaks
+//! directly to `libwayland-client` and the generated wlr-protocol code.
+//! We intentionally do NOT depend on the `wayland-protocols`/
+//! `wayland-protocols-wlr` Rust crates: their generated module layout has
+//! repeatedly changed across releases and broken this crate. The C driver
+//! is compiled from vendored protocol XML via `wayland-scanner` in
+//! `build.rs`, so it is immune to upstream Rust-binding churn.
+//!
+//! STATUS (M1 + M2 complete): all four `aetherflow_platform` traits are
+//! implemented for real against a live Hyprland/wlroots session on this
+//! machine, not stubbed:
+//!
+//! - `InputInject`: virtual pointer (motion/button/scroll) and virtual
+//!   keyboard (key events + keymap upload). `release_all()` tracks held
+//!   keys/buttons in the Rust layer and really releases them.
+//! - `InputCapture`: creates a genuine layer-shell surface (anchored +
+//!   committed with a transparent SHM buffer so wlroots actually maps it),
+//!   binds `wl_pointer` enter/leave listeners, and streams `CaptureEvent`s
+//!   over a channel from a dedicated dispatch thread. On real edge entry it
+//!   also locks the physical cursor (`zwp_pointer_constraints_v1`) and
+//!   streams `CaptureEvent::Motion` deltas via `zwp_relative_pointer_v1` --
+//!   this is what lets AetherFlow keep forwarding mouse movement past the
+//!   physical screen edge instead of just detecting the crossing. Verified
+//!   live end-to-end: a `WaylandInjector` on a *separate* Wayland
+//!   connection driving the real cursor down to the anchored edge produces
+//!   `CaptureEvent::Enter`, then injected motion while locked produces a
+//!   matching stream of `CaptureEvent::Motion` events (confirmed exact
+//!   delta match in isolated C-level testing, and 20 real Motion events
+//!   with correct accumulated totals through the full Rust stack). NOTE:
+//!   on this desktop (Omarchy/Hyprland) transient overlay layers --
+//!   notification popups, the on-screen keyboard panel, app launcher --
+//!   can render above our capture surface and swallow pointer focus; this
+//!   is expected desktop behavior, not a driver bug.
+//! - `Clipboard`: real read/write/watch via `zwlr_data_control_manager_v1`,
+//!   on its own dedicated connection + dispatch thread. Verified both
+//!   directions against the system clipboard independently (`wl-copy`/
+//!   `wl-paste`), plus same-process write-then-read round trips.
+//!
+//! KNOWN LIMITATION: `WaylandCapture::event_stream()` can only be called
+//! once per capture instance -- its `mpsc` receiver is `take()`n on first
+//! call and returns `None` afterward. Fine for the current single-consumer
+//! usage; would need a broadcast channel if multiple consumers are ever
+//! required.
+//!
+//! HARD-WON LESSONS (worth reading before touching edge_capture.c /
+//! virtual_keyboard.c again):
+//! - `zwp_virtual_keyboard_v1.key()` is a protocol violation without a
+//!   prior `keymap()` upload; wlroots compositors don't necessarily reject
+//!   it loudly -- on Hyprland it silently corrupted subsequent seat input
+//!   (virtual-pointer motion stopped moving the cursor at all, no error).
+//!   `aether_keyboard_create()` now uploads a default "us" XKB keymap via
+//!   libxkbcommon automatically so this can't be forgotten.
+//! - `zwp_virtual_keyboard_v1_keymap()`'s C binding argument order is
+//!   `(format, fd, size)`, not `(format, size, fd)` -- getting this backward
+//!   compiles fine (both are integer-ish types) but produces "dup failed:
+//!   Bad file descriptor" at runtime because `size` gets passed as if it
+//!   were the fd.
+//! - A `wl_pointer` listener can receive a synthetic `enter` at the
+//!   sentinel position `(-1, -1)` the instant it's attached via
+//!   `wl_seat_get_pointer()`, paired with an immediate `leave` -- observed
+//!   on Hyprland. This isn't a real edge crossing; `edge_capture.c` filters
+//!   it out so callers only ever see genuine Enter/Leave pairs.
+//! - Virtual-pointer motion events fired back-to-back with no real time
+//!   between them can land on the same millisecond timestamp and get
+//!   coalesced/dropped by the compositor; callers driving many synthetic
+//!   moves in a loop should pace them with a few ms of real delay.
+
+use aetherflow_platform::{
+    CaptureEvent, Clipboard, ClipboardChange, EventStream, InputCapture, InputInject, KeyState,
+    MouseButton, MouseButtonState,
+};
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use futures::stream;
+use std::collections::HashSet;
+use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tracing::{info, warn};
+
+// ============================================================================
+// Raw FFI to the C driver (c/ + build.rs)
+// ============================================================================
+
+#[repr(C)]
+struct CtxOpaque {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct PointerOpaque {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct KeyboardOpaque {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct EdgeCaptureOpaque {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn aether_wayland_connect() -> *mut CtxOpaque;
+    fn aether_wayland_disconnect(ctx: *mut CtxOpaque);
+
+    fn aether_wayland_has_virtual_pointer(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_virtual_keyboard(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_layer_shell(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_pointer_constraints(ctx: *const CtxOpaque) -> bool;
+
+    fn aether_pointer_create(ctx: *mut CtxOpaque) -> *mut PointerOpaque;
+    fn aether_pointer_destroy(ptr: *mut PointerOpaque);
+    fn aether_pointer_motion(ptr: *mut PointerOpaque, time: u32, dx: f64, dy: f64);
+    fn aether_pointer_button(ptr: *mut PointerOpaque, time: u32, button: u32, pressed: bool);
+    fn aether_pointer_axis(ptr: *mut PointerOpaque, time: u32, dx: f64, dy: f64);
+    fn aether_pointer_frame(ptr: *mut PointerOpaque);
+
+    fn aether_keyboard_create(ctx: *mut CtxOpaque) -> *mut KeyboardOpaque;
+    fn aether_keyboard_destroy(kb: *mut KeyboardOpaque);
+    fn aether_keyboard_key(kb: *mut KeyboardOpaque, time: u32, key: u32, pressed: bool);
+    #[allow(dead_code)]
+    fn aether_keyboard_upload_keymap(kb: *mut KeyboardOpaque, data: *const u8, size: u32) -> bool;
+
+    fn aether_edge_capture_create() -> *mut EdgeCaptureOpaque;
+    fn aether_edge_capture_destroy(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_start(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        edge: u32,
+        callback: extern "C" fn(bool, *mut c_void),
+        user_data: *mut c_void,
+    ) -> bool;
+    fn aether_edge_capture_watch_button(
+        ec: *mut EdgeCaptureOpaque,
+        callback: extern "C" fn(u32, bool, *mut c_void),
+        user_data: *mut c_void,
+    );
+    fn aether_edge_capture_watch_key(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        callback: extern "C" fn(u32, bool, *mut c_void),
+        user_data: *mut c_void,
+    );
+    // NOTE: aether_wayland_dispatch() (blocking variant) exists in the C API
+    // but is intentionally not bound here -- dispatch_timeout() below is used
+    // everywhere so background threads can observe a shutdown flag instead of
+    // blocking indefinitely on wl_display_dispatch().
+    fn aether_wayland_dispatch_timeout(ctx: *mut CtxOpaque, timeout_ms: i32) -> i32;
+    fn aether_edge_capture_lock_pointer(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        motion_cb: extern "C" fn(f64, f64, *mut c_void),
+        user_data: *mut c_void,
+    ) -> bool;
+    fn aether_edge_capture_unlock_pointer(ec: *mut EdgeCaptureOpaque);
+    // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
+    // needed on the Rust side -- lock/unlock calls are driven entirely by
+    // the Enter/Leave trampoline, which doesn't need to query lock state.
+}
+
+// SAFETY: the C driver's Wayland objects are only ever touched from the
+// thread that owns the `WaylandInjector`; we serialize all access behind
+// a `Mutex` so `Send + Sync` is upheld at the Rust boundary.
+struct RawState {
+    ctx: *mut CtxOpaque,
+    pointer: *mut PointerOpaque,
+    keyboard: *mut KeyboardOpaque,
+    held_keys: HashSet<u32>,
+    held_buttons: HashSet<u32>,
+}
+unsafe impl Send for RawState {}
+
+fn current_time_ms() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u32)
+        .unwrap_or(0)
+}
+
+fn button_code(button: MouseButton) -> u32 {
+    // Linux evdev BTN_* codes, as expected by zwlr_virtual_pointer_v1.
+    match button {
+        MouseButton::Left => 0x110,
+        MouseButton::Right => 0x111,
+        MouseButton::Middle => 0x112,
+        MouseButton::Extra(code) => code,
+    }
+}
+
+/// Inverse of [`button_code`], for the capture side's wl_pointer button
+/// events (which already arrive as the same evdev BTN_* codes).
+fn evdev_button_to_platform(code: u32) -> MouseButton {
+    match code {
+        0x110 => MouseButton::Left,
+        0x111 => MouseButton::Right,
+        0x112 => MouseButton::Middle,
+        other => MouseButton::Extra(other),
+    }
+}
+
+// ============================================================================
+// WaylandInjector: implements aetherflow_platform::InputInject
+// ============================================================================
+
+pub struct WaylandInjector {
+    state: Mutex<RawState>,
+    pub protocols: AvailableProtocols,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AvailableProtocols {
+    pub virtual_pointer: bool,
+    pub virtual_keyboard: bool,
+    pub layer_shell: bool,
+    pub pointer_constraints: bool,
+}
+
+impl WaylandInjector {
+    /// Connect to the compositor and bind whichever of the required
+    /// protocols it advertises. Never fails just because a protocol is
+    /// missing -- callers should check `self.protocols` and degrade
+    /// gracefully.
+    pub fn connect() -> Result<Self> {
+        let ctx = unsafe { aether_wayland_connect() };
+        if ctx.is_null() {
+            return Err(anyhow!("failed to connect to Wayland display"));
+        }
+
+        let protocols = unsafe {
+            AvailableProtocols {
+                virtual_pointer: aether_wayland_has_virtual_pointer(ctx),
+                virtual_keyboard: aether_wayland_has_virtual_keyboard(ctx),
+                layer_shell: aether_wayland_has_layer_shell(ctx),
+                pointer_constraints: aether_wayland_has_pointer_constraints(ctx),
+            }
+        };
+
+        if !protocols.virtual_pointer {
+            warn!("compositor did not advertise zwlr_virtual_pointer_manager_v1; pointer injection disabled");
+        }
+        if !protocols.virtual_keyboard {
+            warn!("compositor did not advertise zwp_virtual_keyboard_manager_v1; key injection disabled");
+        }
+        info!(?protocols, "connected to Wayland compositor");
+
+        let pointer = if protocols.virtual_pointer {
+            unsafe { aether_pointer_create(ctx) }
+        } else {
+            std::ptr::null_mut()
+        };
+        let keyboard = if protocols.virtual_keyboard {
+            unsafe { aether_keyboard_create(ctx) }
+        } else {
+            std::ptr::null_mut()
+        };
+
+        Ok(Self {
+            state: Mutex::new(RawState {
+                ctx,
+                pointer,
+                keyboard,
+                held_keys: HashSet::new(),
+                held_buttons: HashSet::new(),
+            }),
+            protocols,
+        })
+    }
+}
+
+impl Drop for WaylandInjector {
+    fn drop(&mut self) {
+        let state = self.state.lock().unwrap();
+        unsafe {
+            if !state.pointer.is_null() {
+                aether_pointer_destroy(state.pointer);
+            }
+            if !state.keyboard.is_null() {
+                aether_keyboard_destroy(state.keyboard);
+            }
+            if !state.ctx.is_null() {
+                aether_wayland_disconnect(state.ctx);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl InputInject for WaylandInjector {
+    async fn move_rel(&self, dx: i32, dy: i32) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if state.pointer.is_null() {
+            return Err(anyhow!("virtual pointer not available on this compositor"));
+        }
+        unsafe {
+            aether_pointer_motion(state.pointer, current_time_ms(), dx as f64, dy as f64);
+            aether_pointer_frame(state.pointer);
+        }
+        Ok(())
+    }
+
+    async fn mouse_button(&self, button: MouseButton, state_: MouseButtonState) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.pointer.is_null() {
+            return Err(anyhow!("virtual pointer not available on this compositor"));
+        }
+        let pressed = matches!(state_, MouseButtonState::Pressed);
+        let code = button_code(button);
+        unsafe {
+            aether_pointer_button(state.pointer, current_time_ms(), code, pressed);
+            aether_pointer_frame(state.pointer);
+        }
+        if pressed {
+            state.held_buttons.insert(code);
+        } else {
+            state.held_buttons.remove(&code);
+        }
+        Ok(())
+    }
+
+    async fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if state.pointer.is_null() {
+            return Err(anyhow!("virtual pointer not available on this compositor"));
+        }
+        unsafe {
+            aether_pointer_axis(state.pointer, current_time_ms(), dx as f64, dy as f64);
+            aether_pointer_frame(state.pointer);
+        }
+        Ok(())
+    }
+
+    async fn key(&self, hid_usage: u32, state_: KeyState) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.keyboard.is_null() {
+            return Err(anyhow!("virtual keyboard not available on this compositor"));
+        }
+        let pressed = matches!(state_, KeyState::Pressed);
+        // NOTE: hid_usage here is treated as a raw Linux evdev keycode
+        // (as zwp_virtual_keyboard_v1::key expects), matching the C driver's
+        // aether_keyboard_key() contract. Callers must pass evdev codes,
+        // not USB HID usage IDs, until a translation layer is added.
+        unsafe {
+            aether_keyboard_key(state.keyboard, current_time_ms(), hid_usage, pressed);
+        }
+        if pressed {
+            state.held_keys.insert(hid_usage);
+        } else {
+            state.held_keys.remove(&hid_usage);
+        }
+        Ok(())
+    }
+
+    async fn release_all(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let time = current_time_ms();
+
+        if !state.pointer.is_null() {
+            let held: Vec<u32> = state.held_buttons.drain().collect();
+            for code in held {
+                unsafe {
+                    aether_pointer_button(state.pointer, time, code, false);
+                }
+            }
+            unsafe {
+                aether_pointer_frame(state.pointer);
+            }
+        }
+
+        if !state.keyboard.is_null() {
+            let held: Vec<u32> = state.held_keys.drain().collect();
+            for key in held {
+                unsafe {
+                    aether_keyboard_key(state.keyboard, time, key, false);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Capture: real edge detection via layer-shell + wl_pointer enter/leave.
+// Runs its own Wayland connection + dedicated dispatch thread, separate
+// from WaylandInjector's connection (Wayland event queues are not meant
+// to be shared/dispatched from multiple threads at once).
+// ============================================================================
+
+extern "C" fn edge_capture_trampoline(entered: bool, user_data: *mut c_void) {
+    // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
+    // in WaylandCapture::start, valid for the capture's lifetime (freed in
+    // Drop / at the end of the dispatch thread).
+    let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+    let event = if entered {
+        // Re-lock the real cursor and start streaming relative motion the
+        // instant we re-enter the strip -- this is what lets AetherFlow
+        // keep "moving the mouse" past the edge without the OS cursor
+        // visibly leaving it. lock_pointer() is a no-op if already locked.
+        let lock_ok = unsafe {
+            aether_edge_capture_lock_pointer(
+                cb_ctx.ec,
+                cb_ctx.ctx,
+                relative_motion_trampoline,
+                user_data,
+            )
+        };
+        info!("WaylandCapture: lock_pointer request result = {lock_ok}");
+        CaptureEvent::Enter { x: 0, y: 0 }
+    } else {
+        unsafe { aether_edge_capture_unlock_pointer(cb_ctx.ec) };
+        CaptureEvent::Leave
+    };
+    let _ = cb_ctx.tx.send(event);
+}
+
+extern "C" fn relative_motion_trampoline(dx: f64, dy: f64, user_data: *mut c_void) {
+    // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+    let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+    let _ = cb_ctx.tx.send(CaptureEvent::Motion { dx, dy });
+}
+
+extern "C" fn button_capture_trampoline(button: u32, pressed: bool, user_data: *mut c_void) {
+    // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+    let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+    let platform_button = evdev_button_to_platform(button);
+    let state = if pressed { MouseButtonState::Pressed } else { MouseButtonState::Released };
+    let _ = cb_ctx.tx.send(CaptureEvent::Button { button: platform_button, state });
+}
+
+extern "C" fn key_capture_trampoline(evdev_key: u32, pressed: bool, user_data: *mut c_void) {
+    // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+    let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+    // The C layer hands us a raw Linux evdev KEY_* code straight from the
+    // compositor -- convert to the canonical HID usage ID here (once,
+    // centrally) rather than pushing evdev numbers onto the wire, matching
+    // what every other platform's capture path does.
+    if let Some(hid_usage) = aetherflow_platform::keycodes::evdev_to_hid(evdev_key) {
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let _ = cb_ctx.tx.send(CaptureEvent::Key { hid_usage, state });
+    }
+    // Codes outside the canonical table's coverage are silently dropped
+    // rather than forwarded as garbage -- matches the "reject rather than
+    // mis-map" policy already documented on aetherflow_platform::keycodes.
+}
+
+/// Bundles everything the C callbacks need: the channel to report events on,
+/// plus the edge_capture/ctx pointers so the Enter/Leave trampoline can
+/// lock/unlock the real pointer without a second round-trip through Rust.
+struct CaptureCallbackCtx {
+    tx: mpsc::UnboundedSender<CaptureEvent>,
+    ec: *mut EdgeCaptureOpaque,
+    ctx: *mut CtxOpaque,
+}
+// SAFETY: these raw pointers are only ever dereferenced from the single
+// dedicated Wayland dispatch thread that owns them (see WaylandCapture::start).
+unsafe impl Send for CaptureCallbackCtx {}
+unsafe impl Sync for CaptureCallbackCtx {}
+
+pub struct WaylandCapture {
+    running: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<CaptureEvent>>>,
+}
+
+impl Default for WaylandCapture {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+            rx: Mutex::new(None),
+        }
+    }
+}
+
+impl WaylandCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl InputCapture for WaylandCapture {
+    async fn start(&self) -> Result<()> {
+        if self.running.load(Ordering::SeqCst) {
+            return Ok(()); // already running
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel::<CaptureEvent>();
+
+        let running = self.running.clone();
+        running.store(true, Ordering::SeqCst);
+        let running_for_thread = running.clone();
+
+        // The thread builds its own CaptureCallbackCtx (it owns ec/ctx) and
+        // hands the pointer back via a plain mpsc channel so start() can
+        // report failures / know registration succeeded before returning.
+        let (ctx_addr_tx, ctx_addr_rx) = std::sync::mpsc::channel::<Option<usize>>();
+
+        let handle = std::thread::spawn(move || {
+            let running = running_for_thread;
+            let ctx = unsafe { aether_wayland_connect() };
+            if ctx.is_null() {
+                warn!("WaylandCapture thread: failed to connect to Wayland display");
+                let _ = ctx_addr_tx.send(None);
+                return;
+            }
+            let ec = unsafe { aether_edge_capture_create() };
+            if ec.is_null() {
+                warn!("WaylandCapture thread: failed to allocate edge_capture");
+                unsafe { aether_wayland_disconnect(ctx) };
+                let _ = ctx_addr_tx.send(None);
+                return;
+            }
+
+            // ec/ctx are stable pointers for the rest of this thread's life,
+            // so the callback context can be built and registered in one
+            // aether_edge_capture_start() call -- no re-registration needed.
+            let cb_ctx = Box::new(CaptureCallbackCtx { tx, ec, ctx });
+            let cb_ctx_ptr = Box::as_ref(&cb_ctx) as *const CaptureCallbackCtx as *mut c_void;
+
+            let ok = unsafe {
+                aether_edge_capture_start(
+                    ec,
+                    ctx,
+                    1, // AETHER_EDGE_BOTTOM (avoids overlapping the top status bar during testing)
+                    edge_capture_trampoline,
+                    cb_ctx_ptr,
+                )
+            };
+            if !ok {
+                warn!("WaylandCapture thread: edge_capture_start failed (missing layer_shell/compositor/seat?)");
+                unsafe {
+                    aether_edge_capture_destroy(ec);
+                    aether_wayland_disconnect(ctx);
+                }
+                let _ = ctx_addr_tx.send(None);
+                return;
+            }
+
+            let _ = ctx_addr_tx.send(Some(cb_ctx_ptr as usize));
+            info!("WaylandCapture: edge-capture surface active, dispatching events");
+
+            unsafe {
+                aether_edge_capture_watch_button(ec, button_capture_trampoline, cb_ctx_ptr);
+                aether_edge_capture_watch_key(ec, ctx, key_capture_trampoline, cb_ctx_ptr);
+            }
+
+            while running.load(Ordering::SeqCst) {
+                let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 200) };
+                if ret < 0 {
+                    break;
+                }
+            }
+
+            unsafe {
+                aether_edge_capture_unlock_pointer(ec);
+                aether_edge_capture_destroy(ec);
+                aether_wayland_disconnect(ctx);
+            }
+            // cb_ctx drops here, after dispatch has stopped and no more
+            // callbacks can fire into it.
+            drop(cb_ctx);
+        });
+
+        // Wait for the thread to report success/failure before returning,
+        // so callers see a real error instead of a capture that silently
+        // never produces events.
+        match ctx_addr_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                running.store(false, Ordering::SeqCst);
+                let _ = handle.join();
+                return Err(anyhow!("WaylandCapture: failed to start edge capture (see logs)"));
+            }
+            Err(_) => {
+                // Timed out waiting -- leave the thread running and let the
+                // caller retry stop()/start() rather than blocking forever.
+                warn!("WaylandCapture: start() timed out waiting for capture thread readiness");
+            }
+        }
+
+        *self.thread.lock().unwrap() = Some(handle);
+        *self.rx.lock().unwrap() = Some(rx);
+
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<()> {
+        self.running.store(false, Ordering::SeqCst);
+        // Note: wl_display_dispatch() blocks until the next event; the
+        // thread will exit on its next wakeup rather than instantly.
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
+    fn event_stream(&self) -> EventStream<CaptureEvent> {
+        match self.rx.lock().unwrap().take() {
+            Some(rx) => Box::pin(UnboundedReceiverStream::new(rx)),
+            None => Box::pin(stream::empty()),
+        }
+    }
+}
+
+// ============================================================================
+// Clipboard: real read/write/watch via zwlr_data_control_manager_v1.
+// Runs its own Wayland connection + dedicated dispatch thread (same
+// rationale as WaylandCapture -- a Wayland event queue must be pumped by
+// exactly one thread, and clipboard needs continuous dispatch to keep
+// receiving data_offer/selection events and to serve outgoing send()
+// requests for as long as we own the selection).
+// ============================================================================
+
+#[repr(C)]
+struct ClipboardOpaque {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn aether_clipboard_create(ctx: *mut CtxOpaque) -> *mut ClipboardOpaque;
+    fn aether_clipboard_destroy(cb: *mut ClipboardOpaque);
+    fn aether_clipboard_read(
+        cb: *mut ClipboardOpaque,
+        mime: *const std::os::raw::c_char,
+        out_size: *mut u32,
+    ) -> *mut u8;
+    fn aether_clipboard_write(
+        cb: *mut ClipboardOpaque,
+        mime: *const std::os::raw::c_char,
+        data: *const u8,
+        size: u32,
+    ) -> bool;
+    fn aether_clipboard_watch(
+        cb: *mut ClipboardOpaque,
+        callback: extern "C" fn(*const std::os::raw::c_char, *mut c_void),
+        user_data: *mut c_void,
+    );
+}
+
+extern "C" {
+    fn free(ptr: *mut c_void);
+}
+
+enum ClipboardCommand {
+    Read {
+        mime: String,
+        reply: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+    },
+    Write {
+        mime: String,
+        data: Vec<u8>,
+        reply: std::sync::mpsc::Sender<bool>,
+    },
+}
+
+extern "C" fn clipboard_selection_trampoline(mime: *const std::os::raw::c_char, user_data: *mut c_void) {
+    // SAFETY: user_data is a leaked Box<mpsc::UnboundedSender<ClipboardChange>>
+    // set up in WaylandClipboard::watch, valid for the clipboard's lifetime.
+    let tx = unsafe { &*(user_data as *const mpsc::UnboundedSender<ClipboardChange>) };
+    let mime_str = if mime.is_null() {
+        None
+    } else {
+        Some(unsafe { std::ffi::CStr::from_ptr(mime) }.to_string_lossy().into_owned())
+    };
+    if let Some(mime) = mime_str {
+        let _ = tx.send(ClipboardChange { mime, hash: Vec::new() });
+    }
+}
+
+pub struct WaylandClipboard {
+    running: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    cmd_tx: Mutex<Option<std::sync::mpsc::Sender<ClipboardCommand>>>,
+    watch_tx_holder: Mutex<Option<Box<mpsc::UnboundedSender<ClipboardChange>>>>,
+}
+
+impl Default for WaylandClipboard {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+            cmd_tx: Mutex::new(None),
+            watch_tx_holder: Mutex::new(None),
+        }
+    }
+}
+
+impl WaylandClipboard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start the background connection + dispatch thread if not already
+    /// running. Safe to call multiple times.
+    fn ensure_started(&self, watch_tx_ptr: *mut c_void) -> Result<std::sync::mpsc::Sender<ClipboardCommand>> {
+        {
+            let existing = self.cmd_tx.lock().unwrap();
+            if let Some(tx) = existing.as_ref() {
+                return Ok(tx.clone());
+            }
+        }
+
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<ClipboardCommand>();
+        let running = self.running.clone();
+        running.store(true, Ordering::SeqCst);
+
+        let watch_ptr_addr = watch_tx_ptr as usize;
+
+        let handle = std::thread::spawn(move || {
+            let watch_ptr = watch_ptr_addr as *mut c_void;
+            let ctx = unsafe { aether_wayland_connect() };
+            if ctx.is_null() {
+                warn!("WaylandClipboard thread: failed to connect to Wayland display");
+                return;
+            }
+            let cb = unsafe { aether_clipboard_create(ctx) };
+            if cb.is_null() {
+                warn!("WaylandClipboard thread: failed to create clipboard (missing zwlr_data_control_manager_v1?)");
+                unsafe { aether_wayland_disconnect(ctx) };
+                return;
+            }
+            if !watch_ptr.is_null() {
+                unsafe { aether_clipboard_watch(cb, clipboard_selection_trampoline, watch_ptr) };
+            }
+            info!("WaylandClipboard: connected, dispatching events");
+
+            while running.load(Ordering::SeqCst) {
+                // Drain any pending commands first.
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        ClipboardCommand::Read { mime, reply } => {
+                            let c_mime = std::ffi::CString::new(mime).unwrap_or_default();
+                            let mut size: u32 = 0;
+                            let ptr = unsafe { aether_clipboard_read(cb, c_mime.as_ptr(), &mut size) };
+                            let result = if ptr.is_null() {
+                                None
+                            } else {
+                                let slice = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+                                let v = slice.to_vec();
+                                unsafe { free(ptr as *mut c_void) };
+                                Some(v)
+                            };
+                            let _ = reply.send(result);
+                        }
+                        ClipboardCommand::Write { mime, data, reply } => {
+                            let c_mime = std::ffi::CString::new(mime).unwrap_or_default();
+                            let ok = unsafe {
+                                aether_clipboard_write(cb, c_mime.as_ptr(), data.as_ptr(), data.len() as u32)
+                            };
+                            let _ = reply.send(ok);
+                        }
+                    }
+                }
+
+                let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 200) };
+                if ret < 0 {
+                    break;
+                }
+            }
+
+            unsafe {
+                aether_clipboard_destroy(cb);
+                aether_wayland_disconnect(ctx);
+            }
+        });
+
+        *self.thread.lock().unwrap() = Some(handle);
+        *self.cmd_tx.lock().unwrap() = Some(cmd_tx.clone());
+
+        Ok(cmd_tx)
+    }
+}
+
+impl Drop for WaylandClipboard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        *self.cmd_tx.lock().unwrap() = None;
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[async_trait]
+impl Clipboard for WaylandClipboard {
+    async fn watch(&self) -> Result<EventStream<ClipboardChange>> {
+        let (tx, rx) = mpsc::unbounded_channel::<ClipboardChange>();
+        let tx_boxed = Box::new(tx);
+        let tx_ptr = Box::as_ref(&tx_boxed) as *const _ as *mut c_void;
+
+        self.ensure_started(tx_ptr)?;
+        *self.watch_tx_holder.lock().unwrap() = Some(tx_boxed);
+
+        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+    }
+
+    async fn read(&self, mime: &str) -> Result<Vec<u8>> {
+        let cmd_tx = self.ensure_started(std::ptr::null_mut())?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        cmd_tx
+            .send(ClipboardCommand::Read { mime: mime.to_string(), reply: reply_tx })
+            .map_err(|_| anyhow!("clipboard thread not running"))?;
+
+        let data = tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| anyhow!("clipboard read task join error: {e}"))?
+            .map_err(|_| anyhow!("clipboard thread dropped reply channel"))?;
+
+        data.ok_or_else(|| anyhow!("clipboard has no offer for mime type '{mime}'"))
+    }
+
+    async fn write(&self, mime: &str, data: &[u8]) -> Result<()> {
+        let cmd_tx = self.ensure_started(std::ptr::null_mut())?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        cmd_tx
+            .send(ClipboardCommand::Write {
+                mime: mime.to_string(),
+                data: data.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("clipboard thread not running"))?;
+
+        let ok = tokio::task::spawn_blocking(move || reply_rx.recv())
+            .await
+            .map_err(|e| anyhow!("clipboard write task join error: {e}"))?
+            .map_err(|_| anyhow!("clipboard thread dropped reply channel"))?;
+
+        if ok {
+            Ok(())
+        } else {
+            Err(anyhow!("clipboard write failed (data-control manager unavailable?)"))
+        }
+    }
+}

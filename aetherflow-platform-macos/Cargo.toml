@@ -1,0 +1,22 @@
+[package]
+name = "aetherflow-platform-macos"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aetherflow-platform = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+tracing = { workspace = true }
+blake3 = "1.5"
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.24", features = ["highsierra"] }
+core-foundation = "0.10"
+foreign-types-shared = "0.3"

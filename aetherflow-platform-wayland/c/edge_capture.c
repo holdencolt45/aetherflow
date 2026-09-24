@@ -1,0 +1,680 @@
+/**
+ * @file edge_capture.c
+ * @brief Edge capture using zwlr_layer_shell_v1 and pointer constraints.
+ *
+ * This module provides a basic skeleton for edge detection by tracking
+ * pointer enter/leave events on layer surfaces with anchor configuration.
+ *
+ * Protocol references:
+ *   - zwlr_layer_shell_v1: create layer surfaces with anchors/edges
+ *   - zwp_pointer_constraints: pointer constraints for edge detection
+ *
+ * Build notes:
+ *   - The wayland-protocol interface struct pointers (zwp_pointer_constraints_interface,
+ *     zxdg_shell_v1_interface) come from wayland-protocols headers which may not
+ *     be installed as system includes.  This module uses interface-name strings for
+ *     runtime availability probing via the has_*() functions.  If the headers are
+ *     absent, create/no-op and has_*() returns false.
+ *
+ * The intended workflow is:
+ *   1. aether_wayland_connect() — connects to the compositor and binds core
+ *      protocols (compositor, shell).  Extension protocol objects (layer_shell,
+ *      pointer_constraints) are set during the registry roundtrip by matching
+ *     interface-name strings; NULL if the compositor doesn't announce them.
+ *   2. aether_edge_capture_create() — allocate an edge_capture instance.
+ *   3. aether_edge_capture_attach_layer() — bind a zwlr_layer_surface_v1 to
+ *      the layer_shell; the compositor must have announced zwlr_layer_shell_v1.
+ *   4. aether_edge_capture_attach_constraints() — bind zwp_pointer_constraints
+ *      if the compositor announced it.
+ *   5. aether_edge_capture_on_enter()/on_leave() — pointer enter/leave
+ *      callbacks; stubs that set a flag.
+ *   6. aether_edge_capture_is_entered() / get_layer_surface() /
+ *      get_pointer_constraints() — query helpers.
+ *   7. aether_edge_capture_destroy() — free the instance.
+ */
+
+#define _DEFAULT_SOURCE
+#include "aether_wayland.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+// Include generated wayland-protocols headers from the build tree
+#include "protocol-vp-client.h"
+#include "protocol-ls-client.h"
+#include "protocol-pc-client.h"
+#include "protocol-rp-client.h"
+// Include core wayland-client
+#include <wayland-client.h>
+
+/* ——————————————————————————————————————————————————————— */
+/* Edge-capture state                                                          */
+
+/** Opaque per-edge capture context. */
+struct edge_capture {
+    /* Layer shell managing this surface's layer_surface */
+    struct zwlr_layer_shell_v1 *layer_shell;
+
+    /* Individual layer surface for edge tracking */
+    struct zwlr_layer_surface_v1 *layer_surface;
+
+    /* Pointer constraints object (may be NULL if not available) */
+    struct zwp_pointer_constraints_v1 *pointer_constraints;
+
+    /* Track whether pointer is currently over the surface */
+    bool pointer_entered;
+
+    /* Wayland objects owned by start() */
+    struct wl_surface *surface;
+    struct wl_pointer *pointer;
+    struct wl_shm *shm;
+
+    /* Relative-motion pointer lock (set up by lock_pointer/unlock_pointer) */
+    struct zwp_locked_pointer_v1 *locked_pointer;
+    struct zwp_relative_pointer_v1 *relative_pointer;
+    bool lock_active; /* true only after the compositor's 'locked' event fires */
+    aether_relative_motion_callback motion_cb;
+    void *motion_user_data;
+
+    /* Callback fired on enter/leave */
+    aether_edge_capture_callback callback;
+    void *callback_user_data;
+
+    /* Which edge (enum aether_edge) this instance was started for -- set
+     * in aether_edge_capture_start(), passed back on every Enter/Leave
+     * so the caller can pick a real target monitor by direction instead
+     * of guessing. */
+    int edge;
+
+    /* Button/key capture callbacks (registered via watch_button/watch_key) */
+    aether_button_callback button_callback;
+    void *button_user_data;
+    struct wl_keyboard *keyboard;
+    aether_key_callback key_callback;
+    void *key_user_data;
+
+    /* User data cookie */
+    void *user_data;
+};
+
+/* ——————————————————————————————————————————————————————— */
+/* Edge capture creation                                                         */
+
+/**
+ * aether_edge_capture_create — create a new edge context.
+ *
+ * Returns: pointer to allocated edge_capture, or NULL on failure.
+ *
+ * Note: We initialise layer_shell and pointer_constraints to NULL since
+ * AetherWaylandCtx is forward-declared in aether_wayland.h.  The caller
+ * should use the has_*() probe functions after connect() to determine
+ * availability, then populate the fields via the attach functions below.
+ */
+struct edge_capture *
+aether_edge_capture_create(void)
+{
+    struct edge_capture *ec = calloc(1, sizeof(*ec));
+    if (!ec) return NULL;
+
+    /* Fields are zero-initialised; attach functions will populate them. */
+    ec->layer_shell = NULL;
+    ec->pointer_constraints = NULL;
+
+    return ec;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Edge capture destroy                                                          */
+
+void
+aether_edge_capture_destroy(struct edge_capture *ec)
+{
+    if (!ec) return;
+
+    if (ec->relative_pointer) zwp_relative_pointer_v1_destroy(ec->relative_pointer);
+    if (ec->locked_pointer) zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+    if (ec->keyboard) wl_keyboard_destroy(ec->keyboard);
+    if (ec->pointer) wl_pointer_destroy(ec->pointer);
+    if (ec->layer_surface) zwlr_layer_surface_v1_destroy(ec->layer_surface);
+    if (ec->surface) wl_surface_destroy(ec->surface);
+
+    free(ec);
+}
+
+/* Forward declarations for layer surface handlers */
+static void handle_layer_surface_configure(void *data,
+    struct zwlr_layer_surface_v1 *surface,
+    uint32_t serial, uint32_t width, uint32_t height);
+static void handle_layer_surface_closed(void *data,
+    struct zwlr_layer_surface_v1 *surface);
+
+/* ——————————————————————————————————————————————————————— */
+/* Layer surface create                                                          */
+
+/**
+ * aether_edge_capture_attach_layer — attach a layer_surface for edge tracking.
+ *
+ * The compositor must have announced zwlr_layer_shell_v1 during registry
+ * roundtrip, and the layer_shell object must be bound in ctx.
+ *
+ * Returns: true on success, false if the layer_shell or
+ * zwlr_layer_surface_v1_create cannot be performed.
+ */
+bool
+aether_edge_capture_attach_layer(struct edge_capture *ec,
+    struct wl_surface *surface)
+{
+    if (!ec || !surface) return false;
+
+    /* Use the zwlr prefix from the generated protocol header (protocol-ls-client.h).
+     * ZWLR_LAYER_SHELL_V1_LAYER_TOP is the enum value for the top layer. */
+    ec->layer_surface =
+        zwlr_layer_shell_v1_get_layer_surface(ec->layer_shell, surface,
+            NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "aetherflow-edge");
+    if (!ec->layer_surface) return false;
+
+    /* Attach the layer surface listener */
+    static const struct zwlr_layer_surface_v1_listener layer_listener = {
+        .configure = handle_layer_surface_configure,
+        .closed    = handle_layer_surface_closed,
+    };
+    zwlr_layer_surface_v1_add_listener(ec->layer_surface, &layer_listener, ec);
+
+    return true;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Pointer constraints attach                                                      */
+
+/**
+ * aether_edge_capture_attach_constraints — bind pointer constraints.
+ *
+ * Most compositors announce zwp_pointer_constraints; if available we
+ * bind it now.  If the headers / protocol are absent, this is a no-op.
+ *
+ * NOTE: Uses zwp_pointer_constraints_interface from protocol-vp-client.h
+ * if available.  If the header isn't installed, this is a no-op and
+ * has_pointer_constraints() will return false.
+ */
+bool
+aether_edge_capture_attach_constraints(struct edge_capture *ec,
+    AetherWaylandCtx *ctx)
+{
+    if (!ec || !ctx) return false;
+
+    if (ec->pointer_constraints) return true;
+
+    if (!ctx->pointer_constraints) return false;
+
+    ec->pointer_constraints = ctx->pointer_constraints;
+    return true;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Layer surface event handlers                                                  */
+
+static void
+handle_layer_surface_configure(void *data,
+    struct zwlr_layer_surface_v1 *surface,
+    uint32_t serial, uint32_t width, uint32_t height)
+{
+    struct edge_capture *ec = data;
+
+    /* Required: acknowledge the configure event */
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+
+    if (!ec || !ec->shm || !ec->surface) return;
+    if (width == 0) width = 1;
+    if (height == 0) height = 1;
+
+    int stride = width * 4;
+    int size = stride * height;
+
+    char name[] = "/aetherflow-edge-XXXXXX";
+    int fd = -1;
+    for (int i = 0; i < 100 && fd < 0; i++) {
+        snprintf(name, sizeof(name), "/aetherflow-edge-%06x", rand() & 0xFFFFFF);
+        fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    }
+    if (fd < 0) return;
+    shm_unlink(name);
+
+    if (ftruncate(fd, size) != 0) { close(fd); return; }
+
+    void *pool_data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (pool_data == MAP_FAILED) { close(fd); return; }
+    memset(pool_data, 0, size); /* fully transparent ARGB8888 */
+
+    struct wl_shm_pool *pool = wl_shm_create_pool(ec->shm, fd, size);
+    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0,
+        width, height, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    munmap(pool_data, size);
+    close(fd);
+
+    wl_surface_attach(ec->surface, buffer, 0, 0);
+    wl_surface_damage_buffer(ec->surface, 0, 0, width, height);
+    wl_surface_commit(ec->surface);
+}
+
+static void
+handle_layer_surface_closed(void *data,
+    struct zwlr_layer_surface_v1 *surface)
+{
+    struct edge_capture *ec = data;
+    (void)ec;
+    (void)surface;
+
+    /* Layer surface was closed by the compositor */
+    if (ec) {
+        ec->layer_surface = NULL;
+    }
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Enter / leave event handling stubs                                            */
+
+/**
+ * aether_edge_capture_on_enter — pointer entered the layer surface.
+ *
+ * Stub: record that the pointer is over the surface.  In a full
+ * implementation this would interrogate the anchor/edge configuration
+ * to determine which edge(s) the pointer is near.
+ */
+void
+aether_edge_capture_on_enter(struct edge_capture *ec)
+{
+    if (!ec) return;
+    ec->pointer_entered = true;
+}
+
+/**
+ * aether_edge_capture_on_leave — pointer left the layer surface.
+ *
+ * Stub: clear the entered flag.  Full implementation would compute
+ * edge-specific data (e.g. which anchor corner the pointer approached).
+ */
+void
+aether_edge_capture_on_leave(struct edge_capture *ec)
+{
+    if (!ec) return;
+    ec->pointer_entered = false;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Edge query helpers (stubs)                                                    */
+
+/** Return true if the pointer is currently over the layer surface. */
+bool
+aether_edge_capture_is_entered(const struct edge_capture *ec)
+{
+    if (!ec) return false;
+    return ec->pointer_entered;
+}
+
+/** Return the layer_surface object, or NULL. */
+struct zwlr_layer_surface_v1 *
+aether_edge_capture_get_layer_surface(const struct edge_capture *ec)
+{
+    if (!ec) return NULL;
+    return ec->layer_surface;
+}
+
+/** Return the pointer_constraints object, or NULL. */
+struct zwp_pointer_constraints_v1 *
+aether_edge_capture_get_pointer_constraints(const struct edge_capture *ec)
+{
+    if (!ec) return NULL;
+    return ec->pointer_constraints;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Registry global listeners                                                       */
+
+/* ——————————————————————————————————————————————————————— */
+/* High-level start(): real edge-anchored surface + pointer events              */
+
+static void
+handle_pointer_enter(void *data, struct wl_pointer *pointer,
+    uint32_t serial, struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy)
+{
+    (void)pointer; (void)serial; (void)surface;
+    struct edge_capture *ec = data;
+    if (!ec) return;
+
+    /* Wayland/wlroots seat implementations (observed on Hyprland) can fire
+     * a synthetic enter at the sentinel coordinate (-1, -1) the instant a
+     * wl_pointer listener is attached via wl_seat_get_pointer(), before any
+     * real cursor motion has happened -- this establishes serial state, not
+     * a genuine edge crossing. It's immediately followed by a locked/
+     * unlocked/leave sequence in the same event batch. Ignore it so callers
+     * only see real edge-crossing Enter events. */
+    if (sx == wl_fixed_from_int(-1) && sy == wl_fixed_from_int(-1)) {
+        return;
+    }
+
+    ec->pointer_entered = true;
+    if (ec->callback) ec->callback(true, ec->edge, ec->callback_user_data);
+}
+
+static void
+handle_pointer_leave(void *data, struct wl_pointer *pointer,
+    uint32_t serial, struct wl_surface *surface)
+{
+    (void)pointer; (void)serial; (void)surface;
+    struct edge_capture *ec = data;
+    if (!ec) return;
+
+    /* Guard against the phantom leave that pairs with the phantom (-1,-1)
+     * enter filtered in handle_pointer_enter() above: if we never actually
+     * recorded a real entry (pointer_entered is already false), this leave
+     * has nothing real to end and would otherwise fire a spurious Leave
+     * callback with no matching Enter ever delivered to the caller. */
+    if (!ec->pointer_entered) {
+        return;
+    }
+
+    ec->pointer_entered = false;
+    if (ec->callback) ec->callback(false, ec->edge, ec->callback_user_data);
+}
+
+static void handle_pointer_motion(void *data, struct wl_pointer *pointer,
+    uint32_t time, wl_fixed_t sx, wl_fixed_t sy)
+{ (void)data; (void)pointer; (void)time; (void)sx; (void)sy; }
+
+static void handle_pointer_button(void *data, struct wl_pointer *pointer,
+    uint32_t serial, uint32_t time, uint32_t button, uint32_t state)
+{
+    (void)pointer; (void)serial; (void)time;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->button_callback) return;
+    /* Only forward while actually captured -- clicks on this machine's
+     * own desktop, made anywhere other than our capture strip, never
+     * generate a wl_pointer event for us in the first place (the strip
+     * surface only receives events while the real cursor is over it),
+     * so this doesn't need its own "entered" guard the way the Windows/
+     * macOS hooks do -- those observe ALL system input and must filter;
+     * this only ever sees input already scoped to our surface. */
+    bool pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+    ec->button_callback(button, pressed, ec->button_user_data);
+}
+
+static void handle_pointer_axis(void *data, struct wl_pointer *pointer,
+    uint32_t time, uint32_t axis, wl_fixed_t value)
+{ (void)data; (void)pointer; (void)time; (void)axis; (void)value; }
+
+static void handle_pointer_frame(void *data, struct wl_pointer *pointer)
+{ (void)data; (void)pointer; }
+
+static const struct wl_pointer_listener pointer_listener = {
+    .enter = handle_pointer_enter,
+    .leave = handle_pointer_leave,
+    .motion = handle_pointer_motion,
+    .button = handle_pointer_button,
+    .axis = handle_pointer_axis,
+    .frame = handle_pointer_frame,
+};
+
+bool
+aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    enum aether_edge edge, aether_edge_capture_callback callback, void *user_data)
+{
+    if (!ec || !ctx) return false;
+    if (!ctx->compositor || !ctx->layer_shell || !ctx->seat) return false;
+
+    ec->edge = (int)edge;
+    ec->layer_shell = ctx->layer_shell;
+    ec->shm = ctx->shm;
+
+    ec->surface = wl_compositor_create_surface(ctx->compositor);
+    if (!ec->surface) return false;
+
+    if (!aether_edge_capture_attach_layer(ec, ec->surface)) {
+        wl_surface_destroy(ec->surface);
+        ec->surface = NULL;
+        return false;
+    }
+
+    uint32_t anchor;
+    uint32_t width = 0, height = 0;
+    switch (edge) {
+    case AETHER_EDGE_TOP:    anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+                              height = 1; break;
+    case AETHER_EDGE_BOTTOM: anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+                              height = 1; break;
+    case AETHER_EDGE_LEFT:   anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+                              width = 1; break;
+    case AETHER_EDGE_RIGHT:  anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                     | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+                              width = 1; break;
+    default: return false;
+    }
+
+    zwlr_layer_surface_v1_set_anchor(ec->layer_surface, anchor);
+    zwlr_layer_surface_v1_set_size(ec->layer_surface, width, height);
+    zwlr_layer_surface_v1_set_exclusive_zone(ec->layer_surface, -1);
+    /* On-demand keyboard focus: without this Hyprland (and likely other
+     * wlroots compositors) never treats our capture surface as "focused",
+     * and zwp_pointer_constraints_v1.lock_pointer silently never fires its
+     * 'locked' event even though the request itself succeeds. We don't
+     * actually need keyboard events here -- just enough focus to make
+     * pointer locking activate. */
+    zwlr_layer_surface_v1_set_keyboard_interactivity(ec->layer_surface,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+    wl_surface_commit(ec->surface);
+    wl_display_roundtrip(ctx->display);
+
+    ec->pointer = wl_seat_get_pointer(ctx->seat);
+    if (!ec->pointer) return false;
+
+    ec->callback = callback;
+    ec->callback_user_data = user_data;
+    wl_pointer_add_listener(ec->pointer, &pointer_listener, ec);
+
+    return true;
+}
+
+void
+aether_edge_capture_watch_button(struct edge_capture *ec,
+    aether_button_callback callback, void *user_data)
+{
+    if (!ec) return;
+    ec->button_callback = callback;
+    ec->button_user_data = user_data;
+}
+
+static void
+handle_keyboard_keymap(void *data, struct wl_keyboard *kb,
+    uint32_t format, int32_t fd, uint32_t size)
+{
+    (void)data; (void)kb; (void)format;
+    /* We only care about key press/release events, not the keymap
+     * itself -- evdev keycodes arrive in handle_keyboard_key() below
+     * regardless of layout, which is all this capture path forwards
+     * (the layout-aware symbol lookup, if ever needed, belongs on the
+     * *injecting* end, not here). Still must close the fd we're handed
+     * or it leaks one per keymap update. */
+    if (fd >= 0) close(fd);
+    (void)size;
+}
+
+static void
+handle_keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
+    struct wl_surface *surface, struct wl_array *keys)
+{ (void)data; (void)kb; (void)serial; (void)surface; (void)keys; }
+
+static void
+handle_keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
+    struct wl_surface *surface)
+{ (void)data; (void)kb; (void)serial; (void)surface; }
+
+static void
+handle_keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
+    uint32_t time, uint32_t key, uint32_t state)
+{
+    (void)kb; (void)serial; (void)time;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->key_callback) return;
+    /* Same reasoning as handle_pointer_button: this seat's keyboard focus
+     * is on-demand and tied to our capture surface's focus state (set in
+     * aether_edge_capture_start()), so we only receive key events at all
+     * while genuinely focused/captured -- no separate "entered" guard
+     * needed here either. */
+    bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    ec->key_callback(key, pressed, ec->key_user_data);
+}
+
+static void
+handle_keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
+    uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group)
+{
+    (void)data; (void)kb; (void)serial;
+    (void)mods_depressed; (void)mods_latched; (void)mods_locked; (void)group;
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+    .keymap = handle_keyboard_keymap,
+    .enter = handle_keyboard_enter,
+    .leave = handle_keyboard_leave,
+    .key = handle_keyboard_key,
+    .modifiers = handle_keyboard_modifiers,
+};
+
+void
+aether_edge_capture_watch_key(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    aether_key_callback callback, void *user_data)
+{
+    if (!ec || !ctx || !ctx->seat) return;
+    if (!ec->keyboard) {
+        ec->keyboard = wl_seat_get_keyboard(ctx->seat);
+        if (!ec->keyboard) return;
+        wl_keyboard_add_listener(ec->keyboard, &keyboard_listener, ec);
+    }
+    ec->key_callback = callback;
+    ec->key_user_data = user_data;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* Relative pointer motion: lock the real cursor, stream deltas          */
+
+static void
+handle_relative_motion(void *data, struct zwp_relative_pointer_v1 *pointer,
+    uint32_t utime_hi, uint32_t utime_lo,
+    wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
+{
+    (void)pointer; (void)utime_hi; (void)utime_lo; (void)dx; (void)dy;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->motion_cb) return;
+    /* Prefer unaccelerated deltas: we're forwarding raw motion to a peer
+     * machine, which will apply its own pointer acceleration on the far
+     * end. Using the accelerated values here would double-apply it. */
+    double ddx = wl_fixed_to_double(dx_unaccel);
+    double ddy = wl_fixed_to_double(dy_unaccel);
+    ec->motion_cb(ddx, ddy, ec->motion_user_data);
+}
+
+static const struct zwp_relative_pointer_v1_listener relative_pointer_listener = {
+    .relative_motion = handle_relative_motion,
+};
+
+static void
+handle_locked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
+{
+    (void)locked_pointer;
+    struct edge_capture *ec = data;
+    if (ec) ec->lock_active = true;
+}
+
+static void
+handle_unlocked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
+{
+    (void)locked_pointer;
+    struct edge_capture *ec = data;
+    if (ec) ec->lock_active = false;
+}
+
+static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
+    .locked = handle_locked,
+    .unlocked = handle_unlocked,
+};
+
+/**
+ * aether_edge_capture_lock_pointer — lock the real cursor at its current
+ * position and start receiving relative motion deltas instead.
+ *
+ * Requires both zwp_pointer_constraints_v1 and zwp_relative_pointer_manager_v1
+ * to be bound (probe with aether_wayland_has_pointer_constraints() /
+ * aether_wayland_has_relative_pointer() first), and an active
+ * ec->pointer/ec->surface from a prior aether_edge_capture_start() call.
+ */
+bool
+aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    aether_relative_motion_callback motion_cb, void *user_data)
+{
+    if (!ec || !ctx || !motion_cb) return false;
+    if (!ec->pointer || !ec->surface) return false;
+    if (!ctx->pointer_constraints || !ctx->relative_pointer_mgr) return false;
+    if (ec->locked_pointer) return true; /* already locked */
+
+    /* zwp_pointer_constraints_v1.lifetime: ONESHOT means the lock auto-releases
+     * once broken (e.g. focus change); we re-lock on every capture Enter so
+     * that's the right semantics here rather than PERSISTENT. */
+    ec->locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
+        ctx->pointer_constraints, ec->surface, ec->pointer, NULL,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    if (!ec->locked_pointer) return false;
+
+    ec->relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(
+        ctx->relative_pointer_mgr, ec->pointer);
+    if (!ec->relative_pointer) {
+        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+        ec->locked_pointer = NULL;
+        return false;
+    }
+
+    ec->motion_cb = motion_cb;
+    ec->motion_user_data = user_data;
+    zwp_relative_pointer_v1_add_listener(ec->relative_pointer,
+        &relative_pointer_listener, ec);
+    zwp_locked_pointer_v1_add_listener(ec->locked_pointer,
+        &locked_pointer_listener, ec);
+
+    wl_display_flush(ctx->display);
+    return true;
+}
+
+void
+aether_edge_capture_unlock_pointer(struct edge_capture *ec)
+{
+    if (!ec) return;
+    if (ec->relative_pointer) {
+        zwp_relative_pointer_v1_destroy(ec->relative_pointer);
+        ec->relative_pointer = NULL;
+    }
+    if (ec->locked_pointer) {
+        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+        ec->locked_pointer = NULL;
+    }
+    ec->motion_cb = NULL;
+    ec->motion_user_data = NULL;
+    ec->lock_active = false;
+}
+
+bool
+aether_edge_capture_is_locked(const struct edge_capture *ec)
+{
+    return ec && ec->lock_active;
+}
+
+/* ——————————————————————————————————————————————————————— */
+/* End of edge_capture.c */

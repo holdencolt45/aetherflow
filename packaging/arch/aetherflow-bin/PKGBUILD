@@ -1,0 +1,17 @@
+# Maintainer: Your Name <your@email.com>
+pkgname=aetherflow-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="AetherFlow - High performance software KVM (Pre-built)"
+arch=('x86_64')
+url="https://github.com/your-repo/aetherflow"
+license=('GPL-2.0')
+depends=('openssl' 'libxkbcommon' 'wayland' 'wayland-protocols')
+source=("aetherflow-${pkgver}.tar.gz::https://github.com/your-repo/aetherflow/releases/download/v${pkgver}/aetherflow-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir"
+  install -Dm755 aetherflow "$pkgdir/usr/bin/aetherflow"
+  install -Dm644 packaging/systemd/aetherflow.service "$pkgdir/usr/lib/systemd/user/aetherflow.service"
+}
