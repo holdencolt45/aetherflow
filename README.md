@@ -26,3 +26,16 @@ cargo build --release -p aetherflow-gui
 Drag `packaging/macos/AetherFlow.app` to `/Applications`, open it once, then grant **Accessibility** and **Input Monitoring** to **AetherFlow**. Reopen it. macOS does not show that prompt by itself. Do not grant `target/debug/aetherflow` — that path changes and the grant does nothing.
 
 The command-line `aetherflow` binary is separate. Installing the app does not replace it.
+
+## Goals
+
+The installer is Rust. It must support more than one Linux desktop. On each machine it detects the desktop and installs the driver that desktop can actually run. The user chooses which computer is the host — the one with the keyboard. That choice is not inferred from the desktop or the operating system. A supported machine must be able to be either side.
+
+Desktops in scope:
+
+- **Hyprland.** Current driver: virtual pointer and keyboard, plus a layer-shell edge strip. A screen disappearing must not abort the session (`wl_registry.global_remove` is required).
+- **KDE Plasma.** KWin does not offer those wlroots protocols. Injection can use `/dev/uinput` (see `kde-host-support`, not merged). Capture still needs a KDE path. Do not call uinput “KDE host support.”
+- **GNOME.** No wlroots virtual pointer or layer shell. The driver is the Remote Desktop and Input Capture portals, not the Hyprland protocols.
+- **COSMIC.** Has layer shell. Does not speak the wlroots virtual-pointer protocol, and its portal does not implement Input Capture or Remote Desktop. It needs its own compositor protocols, or uinput for injection. Do not install the Hyprland driver and hope.
+
+macOS and Windows stay first-class hosts and clients. The Linux installer does not assume this machine is Hyprland, and it does not assume the other computer is a Mac.
