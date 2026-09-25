@@ -1,0 +1,13 @@
+[package]
+name = "aetherflow-platform-uinput"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aetherflow-platform = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"

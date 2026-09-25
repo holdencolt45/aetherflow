@@ -4,8 +4,8 @@
 //! user passes. It is not inferred from the desktop.
 
 use aetherflow_install::{
-    decide, desktop_name, detect, install_hyprland, role_name, Decision, DesktopEnv, InstallLayout,
-    RoleChoice,
+    decide, desktop_name, detect, install_hyprland, install_kde_client, role_name, Decision,
+    DesktopEnv, InstallLayout, RoleChoice,
 };
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -62,13 +62,17 @@ fn main() -> Result<()> {
                 role_name(role)
             );
             if !args.apply {
-                println!("Dry run. Nothing copied. Pass --apply to install the Hyprland driver.");
+                println!("Dry run. Nothing copied. Pass --apply to install the {driver} driver.");
                 println!("This does not start AetherFlow and does not open a port.");
                 return Ok(());
             }
             let layout = layout_for(&args.prefix)?;
-            install_hyprland(&args.from, &layout, role)?;
-            println!("Installed the Hyprland driver.");
+            match driver {
+                "hyprland" => install_hyprland(&args.from, &layout, role)?,
+                "kde-uinput" => install_kde_client(&args.from, &layout, role)?,
+                other => bail!("no installer for driver {other}"),
+            }
+            println!("Installed the {driver} driver.");
             println!("Record: {}", layout.record_path.display());
             println!("The window is on the app menu. It is not running. Nothing is listening.");
             Ok(())

@@ -161,9 +161,24 @@ fn build_session_role(role: Role, edge: Edge) -> Result<SessionRole> {
         Role::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;
-            Ok(SessionRole::Client {
-                injector: Arc::new(injector),
-            })
+            // Hyprland has both protocols. Keep that path. uinput is only
+            // for a compositor that has neither, such as KWin. It cannot
+            // capture, and it cannot warp the pointer to the entry edge.
+            if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
+                Ok(SessionRole::Client {
+                    injector: Arc::new(injector),
+                })
+            } else {
+                tracing::warn!(
+                    "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
+                );
+                let uinput = aetherflow_platform_uinput::UinputInjector::new().context(
+                    "no compositor input protocols, and /dev/uinput is unavailable",
+                )?;
+                Ok(SessionRole::Client {
+                    injector: Arc::new(uinput),
+                })
+            }
         }
     }
 }

@@ -1,9 +1,9 @@
 //! First slice of the installer.
 //!
 //! Detect the desktop. Install the Hyprland driver only on Hyprland.
-//! On KDE Plasma, GNOME, and COSMIC, stop. Do not install the Hyprland
-//! driver and hope. The user chooses host or client. That choice is not
-//! read from the desktop.
+//! On KDE Plasma, install the uinput client driver only when the user
+//! said this computer is the client. KDE cannot be the host. On GNOME
+//! and COSMIC, stop. Do not install the Hyprland driver and hope.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -146,7 +146,9 @@ fn desktops_in_name(raw: &str) -> Vec<Desktop> {
     found
 }
 
-/// Pick the driver for this desktop. Role does not change the driver.
+/// Pick the driver for this desktop. On Hyprland the role is recorded
+/// and does not change the driver. On KDE the role decides whether a
+/// client driver can be installed. KDE cannot be the host.
 pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
     match detected {
         Detected::One(Desktop::Hyprland) => Decision::Install {
@@ -154,9 +156,16 @@ pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
             driver: "hyprland",
             role,
         },
-        Detected::One(Desktop::KdePlasma) => Decision::Refuse {
-            detected,
-            reason: "KDE Plasma has no capture driver yet. /dev/uinput can inject on a KDE client. It cannot be the computer with the keyboard. The Hyprland driver was not installed.".into(),
+        Detected::One(Desktop::KdePlasma) => match role {
+            RoleChoice::Client => Decision::Install {
+                desktop: Desktop::KdePlasma,
+                driver: "kde-uinput",
+                role,
+            },
+            RoleChoice::Host => Decision::Refuse {
+                detected,
+                reason: "KDE Plasma has no capture driver. It cannot be the computer with the keyboard. /dev/uinput injects only when this computer is the client. The Hyprland driver was not installed.".into(),
+            },
         },
         Detected::One(Desktop::Gnome) => Decision::Refuse {
             detected,
@@ -236,6 +245,47 @@ pub fn install_hyprland(
         "desktop = \"hyprland\"\ndriver = \"hyprland\"\nrole = \"{}\"\n",
         role_name(role)
     );
+    fs::write(&layout.record_path, record)?;
+    Ok(())
+}
+
+/// Copy the same release binaries, and record that this machine injects
+/// with uinput. Does not start a process and does not open a port.
+/// The caller must already have decided a KDE client.
+pub fn install_kde_client(
+    from: &Path,
+    layout: &InstallLayout,
+    role: RoleChoice,
+) -> Result<()> {
+    if role != RoleChoice::Client {
+        bail!("KDE Plasma cannot be the host");
+    }
+    let cli = from.join("aetherflow");
+    let gui = from.join("aetherflow-gui");
+    if !cli.is_file() {
+        bail!(
+            "missing {} — build the release binaries before installing",
+            cli.display()
+        );
+    }
+    if !gui.is_file() {
+        bail!(
+            "missing {} — build the release binaries before installing",
+            gui.display()
+        );
+    }
+    fs::create_dir_all(&layout.bin_dir)?;
+    fs::create_dir_all(&layout.applications_dir)?;
+    if let Some(parent) = layout.record_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    copy_exe(&cli, &layout.bin_dir.join("aetherflow"))?;
+    copy_exe(&gui, &layout.bin_dir.join("aetherflow-gui"))?;
+    fs::write(
+        layout.applications_dir.join("aetherflow-gui.desktop"),
+        DESKTOP_FILE,
+    )?;
+    let record = "desktop = \"kde-plasma\"\ndriver = \"kde-uinput\"\nrole = \"client\"\n";
     fs::write(&layout.record_path, record)?;
     Ok(())
 }
@@ -368,6 +418,61 @@ mod tests {
         assert!(layout.bin_dir.join("aetherflow").is_file());
         assert!(layout.applications_dir.join("aetherflow-gui.desktop").is_file());
         assert!(!root.join("24801").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kde_client_gets_uinput_and_kde_host_does_not() {
+        let client = decide(detect(&env_named("KDE")), RoleChoice::Client);
+        assert_eq!(
+            client,
+            Decision::Install {
+                desktop: Desktop::KdePlasma,
+                driver: "kde-uinput",
+                role: RoleChoice::Client,
+            }
+        );
+        let host = decide(detect(&env_named("KDE")), RoleChoice::Host);
+        match host {
+            Decision::Refuse { reason, .. } => {
+                assert!(reason.contains("cannot be the computer with the keyboard"));
+                assert!(reason.contains("was not installed"));
+            }
+            Decision::Install { .. } => panic!("KDE must not be installed as host"),
+        }
+        for name in ["GNOME", "COSMIC"] {
+            let decision = decide(detect(&env_named(name)), RoleChoice::Client);
+            assert!(
+                matches!(decision, Decision::Refuse { .. }),
+                "{name} client must not install"
+            );
+        }
+    }
+
+    #[test]
+    fn kde_install_records_uinput_and_does_not_listen() {
+        let root = std::env::temp_dir().join(format!(
+            "aetherflow-install-kde-{}"
+            , std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let from = root.join("from");
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("aetherflow"), b"cli").unwrap();
+        fs::write(from.join("aetherflow-gui"), b"gui").unwrap();
+        let layout = InstallLayout {
+            bin_dir: root.join("bin"),
+            applications_dir: root.join("applications"),
+            record_path: root.join("config").join("install.toml"),
+        };
+        install_kde_client(&from, &layout, RoleChoice::Client).unwrap();
+        let record = fs::read_to_string(&layout.record_path).unwrap();
+        assert!(record.contains("driver = \"kde-uinput\""));
+        assert!(record.contains("role = \"client\""));
+        assert!(!record.contains("hyprland"));
+        assert!(layout.bin_dir.join("aetherflow").is_file());
+        assert!(!root.join("24801").exists());
+        assert!(install_kde_client(&from, &layout, RoleChoice::Host).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
