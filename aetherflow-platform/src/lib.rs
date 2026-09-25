@@ -66,6 +66,10 @@ pub enum CaptureEvent {
     /// driver converts HID -> native on the way in. Never a raw
     /// platform-specific code.
     Key { hid_usage: u32, state: KeyState },
+    /// Wheel deltas in pixels. Positive `dy` is down, positive `dx` is
+    /// right — the Wayland axis direction. A Mac capture driver flips
+    /// its vertical sign before emitting this.
+    Scroll { dx: i32, dy: i32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +103,11 @@ pub trait InputInject: Send + Sync {
     async fn enter_at(&self, _along_bp: i32, _host_edge: i32, _host_w: i32, _host_h: i32) -> Result<()> {
         Ok(())
     }
+    /// Upload the host keyboard layout. Empty, and injectors with no
+    /// keymap, are a no-op. Returns false when the layout cannot be compiled.
+    fn set_keyboard_layout(&self, _layout: &str) -> bool {
+        false
+    }
 }
 
 /// Captures local input at the screen edges (used when this machine is the
@@ -118,6 +127,7 @@ pub trait Clipboard: Send + Sync {
     async fn write(&self, mime: &str, data: &[u8]) -> Result<()>;
 }
 
+pub mod keyboard_layout;
 pub mod keycodes;
 pub mod stub;
 pub use stub::PlatformStub;

@@ -55,6 +55,13 @@ mod mac {
     pub(super) const FIELD_MOUSE_EVENT_DELTA_Y: u32 = 5; // kCGMouseEventDeltaY
     const FIELD_MOUSE_EVENT_BUTTON_NUMBER: u32 = 6; // kCGMouseEventButtonNumber
     pub(super) const FIELD_KEYBOARD_EVENT_KEYCODE: u32 = 9; // kCGKeyboardEventKeycode
+    /// Line deltas. Axis1 is vertical (positive = up). Axis2 is horizontal
+    /// (positive = right).
+    pub(super) const FIELD_SCROLL_DELTA_AXIS_1: u32 = 11;
+    pub(super) const FIELD_SCROLL_DELTA_AXIS_2: u32 = 12;
+    /// Pixel deltas. Same axes and signs as the line fields.
+    pub(super) const FIELD_SCROLL_POINT_DELTA_AXIS_1: u32 = 96;
+    pub(super) const FIELD_SCROLL_POINT_DELTA_AXIS_2: u32 = 97;
 
     pub(super) fn event_source() -> Result<CGEventSource> {
         CGEventSource::new(CGEventSourceStateID::HIDSystemState)
@@ -740,6 +747,50 @@ mod capture {
         }
     }
 
+    /// Park the virtual cursor on the outer edge, not inside the 5px
+    /// entry band. Leave is `edge - SLOP`, so starting at `edge - 4`
+    /// makes a 1px twitch a return.
+    fn virtual_origin(screen: &ScreenGeometry, edge: aetherflow_platform::Edge, x: f64, y: f64) -> (f64, f64) {
+        use aetherflow_platform::Edge;
+        let left = screen.x as f64;
+        let top = screen.y as f64;
+        let right = left + screen.width as f64;
+        let bottom = top + screen.height as f64;
+        let along_x = x.clamp(left, (right - 1.0).max(left));
+        let along_y = y.clamp(top, (bottom - 1.0).max(top));
+        match edge {
+            Edge::Right => (right, along_y),
+            Edge::Left => (left, along_y),
+            Edge::Top => (along_x, top),
+            Edge::Bottom => (along_x, bottom),
+        }
+    }
+
+    /// Motion back onto this computer. For a right-edge cross that is a
+    /// leftward delta. Warp-to-center is the same direction.
+    fn is_host_ward(edge: aetherflow_platform::Edge, dx: f64, dy: f64) -> bool {
+        use aetherflow_platform::Edge;
+        match edge {
+            Edge::Right => dx < -0.5,
+            Edge::Left => dx > 0.5,
+            Edge::Top => dy > 0.5,
+            Edge::Bottom => dy < -0.5,
+        }
+    }
+
+    /// Pixel deltas for the wire. Mac vertical positive is up; Wayland
+    /// positive is down. A notch wheel often reports a line delta and a
+    /// zero point delta — scale that so the peer actually moves.
+    fn scroll_wire_delta(event: &CGEvent) -> (i32, i32) {
+        let mut vertical = event.get_integer_value_field(mac::FIELD_SCROLL_POINT_DELTA_AXIS_1) as i32;
+        let mut horizontal = event.get_integer_value_field(mac::FIELD_SCROLL_POINT_DELTA_AXIS_2) as i32;
+        if vertical == 0 && horizontal == 0 {
+            vertical = event.get_integer_value_field(mac::FIELD_SCROLL_DELTA_AXIS_1) as i32 * 16;
+            horizontal = event.get_integer_value_field(mac::FIELD_SCROLL_DELTA_AXIS_2) as i32 * 16;
+        }
+        (horizontal, -vertical)
+    }
+
     /// Fraction along the crossed edge, 0..=10000. Left/right edges use Y;
     /// top/bottom edges use X. The client maps this onto its facing edge.
     fn edge_along_bp(screen: &ScreenGeometry, edge: aetherflow_platform::Edge, x: f64, y: f64) -> i32 {
@@ -932,6 +983,7 @@ mod capture {
             CGEventType::KeyDown,
             CGEventType::KeyUp,
             CGEventType::FlagsChanged,
+            CGEventType::ScrollWheel,
         ];
         let event_mask: u64 = events
             .iter()
@@ -1021,6 +1073,8 @@ mod capture {
                                 KeyState::Released
                             };
                             let _ = tx_for_cb.send(CaptureEvent::Key { hid_usage, state: key_state });
+                        } else if matches!(etype, CGEventType::KeyDown) {
+                            info!(keycode = mac_keycode, "key unmapped, dropped");
                         }
                     }
                     return cap_state.entered;
@@ -1055,6 +1109,21 @@ mod capture {
                         let _ = tx_for_cb.send(CaptureEvent::Button { button, state: button_state });
                     }
                     return cap_state.entered;
+                }
+
+                // The wheel is not a mouse-move. If it is left out of the
+                // tap, the Mac window under the parked cursor keeps
+                // scrolling while the peer also moves. Swallow it only
+                // while captured, and forward pixel deltas.
+                if matches!(etype, CGEventType::ScrollWheel) {
+                    if !cap_state.entered {
+                        return false;
+                    }
+                    let (dx, dy) = scroll_wire_delta(&event);
+                    if dx != 0 || dy != 0 {
+                        let _ = tx_for_cb.send(CaptureEvent::Scroll { dx, dy });
+                    }
+                    return true;
                 }
 
                 // Handle mouse motion events — the core of capture logic.
@@ -1127,12 +1196,18 @@ mod capture {
                             cap_state.entered_edge = edge;
                             cap_state.warp_x = center.x;
                             cap_state.warp_y = center.y;
-                            // Virtual position starts at the real crossing
-                            // point (not the warp center) so the very next
-                            // delta-driven update continues smoothly from
-                            // where the user's hand actually was.
-                            cap_state.virtual_x = loc.x;
-                            cap_state.virtual_y = loc.y;
+                            // Start on the outer edge, not inside the 5px
+                            // entry band. Leave is `edge - SLOP`. Entering
+                            // at `edge - 4` means a 1px twitch after grace
+                            // is already a return.
+                            let (ox, oy) = virtual_origin(
+                                &layout_for_cb.screens[current_screen_idx],
+                                edge,
+                                loc.x,
+                                loc.y,
+                            );
+                            cap_state.virtual_x = ox;
+                            cap_state.virtual_y = oy;
                             cap_state.warp_drops_left = 3;
                             cap_state.entered_at = Some(std::time::Instant::now());
                             // A Shift already held when the cursor crossed
@@ -1196,15 +1271,23 @@ mod capture {
                         cap_state.warp_drops_left = 0;
                     }
 
+                    // Warp echo and edge jitter point back onto the host.
+                    // Counting them during grace moves the virtual cursor
+                    // inside the leave margin, so the first event after
+                    // grace snaps the pointer home on a 1px twitch.
+                    let grace = cap_state
+                        .entered_at
+                        .map(|t| t.elapsed() < std::time::Duration::from_millis(180))
+                        .unwrap_or(false);
+                    if grace && is_host_ward(cap_state.entered_edge, dx, dy) {
+                        return true;
+                    }
+
                     cap_state.virtual_x += dx;
                     cap_state.virtual_y += dy;
 
                     let entered_idx = cap_state.entered_screen_idx;
                     let screen = &layout_for_cb.screens[entered_idx];
-                    let grace = cap_state
-                        .entered_at
-                        .map(|t| t.elapsed() < std::time::Duration::from_millis(180))
-                        .unwrap_or(false);
                     let pulled_back = pulled_back_onto_host(
                         screen,
                         cap_state.entered_edge,

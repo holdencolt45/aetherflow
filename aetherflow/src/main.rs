@@ -277,7 +277,18 @@ async fn main() -> Result<()> {
                 None => (None, None),
             };
 
-            let server = AetherServer::new(socket_addr, acceptor, name, session_role, clip, external);
+            let (keyboard_layout, layout_fallback) =
+                aetherflow::layout::hello_layouts(matches!(role, Role::Host));
+            let server = AetherServer::new(
+                socket_addr,
+                acceptor,
+                name,
+                session_role,
+                clip,
+                external,
+                keyboard_layout,
+                layout_fallback,
+            );
             info!(
                 "AetherFlow serving on {socket_addr} (role: {role:?}, clipboard: {clipboard}, sync_dir: {:?})",
                 sync_dir
@@ -316,6 +327,7 @@ async fn main() -> Result<()> {
             // Wait for the server's Hello, then reply with ours, so the
             // connection is a clean two-way handshake instead of a dangling
             // TLS socket the server is left waiting to read from.
+            let mut reported_layout = String::new();
             if let Some(msg) = peer_conn.stream.next().await {
                 let envelope = msg?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
@@ -323,8 +335,12 @@ async fn main() -> Result<()> {
                         "Peer identified as '{}' (protocol v{})",
                         hello.screen_name, hello.protocol_version
                     );
+                    reported_layout = hello.keyboard_layout;
                 }
             }
+            let layout = aetherflow::layout::layout_for_client(&reported_layout);
+            session_role.apply_host_layout(&layout);
+            let (our_layout, _) = aetherflow::layout::hello_layouts(matches!(role, Role::Host));
             peer_conn
                 .stream
                 .send(Envelope {
@@ -334,6 +350,7 @@ async fn main() -> Result<()> {
                         width: 0,
                         height: 0,
                         stream_id: 0,
+                        keyboard_layout: our_layout,
                     })),
                 })
                 .await?;

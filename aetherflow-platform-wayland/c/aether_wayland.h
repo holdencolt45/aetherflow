@@ -88,6 +88,11 @@ void aether_pointer_frame(AetherVirtualPointer* ptr);
 AetherVirtualKeyboard* aether_keyboard_create(AetherWaylandCtx* ctx);
 void aether_keyboard_destroy(AetherVirtualKeyboard* kb);
 void aether_keyboard_key(AetherVirtualKeyboard* kb, uint32_t time, uint32_t key, bool pressed);
+void aether_keyboard_set_numlock(AetherVirtualKeyboard* kb, bool on);
+// Recompile and upload an XKB layout. variant may be NULL or empty.
+// false leaves the keymap already installed.
+bool aether_keyboard_set_layout(AetherVirtualKeyboard* kb,
+    const char* layout, const char* variant);
 
 // Keymap (to be implemented)
 bool aether_keyboard_upload_keymap(AetherVirtualKeyboard* kb, const uint8_t* data, uint32_t size);

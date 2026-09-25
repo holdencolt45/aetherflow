@@ -107,6 +107,7 @@ impl App {
             edge,
             clipboard: self.cfg.clipboard,
             sync_dir: None,
+            numpad: self.cfg.numpad,
         };
         self.session = Some(spawn_session(cfg, &self.rt));
     }
@@ -209,6 +210,30 @@ impl eframe::App for App {
             ui.separator();
             layout::show(ui, &mut self.cfg.edge, &mut self.layout_drag);
             ui.checkbox(&mut self.cfg.clipboard, "Clipboard");
+            ui.checkbox(
+                &mut self.cfg.numpad,
+                "Number pad — digits from a keyboard that has one",
+            );
+            ui.label("Layout if the other computer doesn't report one");
+            egui::ComboBox::from_id_salt("layout_fallback")
+                .selected_text(if self.cfg.keyboard_layout.is_empty() {
+                    "us".to_string()
+                } else {
+                    self.cfg.keyboard_layout.clone()
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cfg.keyboard_layout, String::new(), "us");
+                    for name in [
+                        "gb", "de", "fr", "es", "it", "pt", "ca", "ch", "nl", "se", "no", "dk",
+                        "fi", "pl", "ru", "jp",
+                    ] {
+                        ui.selectable_value(
+                            &mut self.cfg.keyboard_layout,
+                            name.to_string(),
+                            name,
+                        );
+                    }
+                });
 
             ui.separator();
             ui.checkbox(&mut self.show_log, "Log view");

@@ -103,6 +103,25 @@ pub fn hid_to_evdev(hid_usage: u32) -> Option<u32> {
         0xE5 => 54,  // KEY_RIGHTSHIFT
         0xE6 => 100, // KEY_RIGHTALT
         0xE7 => 126, // KEY_RIGHTMETA
+        // Keypad. A machine with no number pad still has to type these
+        // when the other computer's keyboard has one.
+        0x53 => 69,  // KEY_NUMLOCK
+        0x54 => 98,  // KEY_KPSLASH
+        0x55 => 55,  // KEY_KPASTERISK
+        0x56 => 74,  // KEY_KPMINUS
+        0x57 => 78,  // KEY_KPPLUS
+        0x58 => 96,  // KEY_KPENTER
+        0x59 => 79,  // KEY_KP1
+        0x5A => 80,  // KEY_KP2
+        0x5B => 81,  // KEY_KP3
+        0x5C => 75,  // KEY_KP4
+        0x5D => 76,  // KEY_KP5
+        0x5E => 77,  // KEY_KP6
+        0x5F => 71,  // KEY_KP7
+        0x60 => 72,  // KEY_KP8
+        0x61 => 73,  // KEY_KP9
+        0x62 => 82,  // KEY_KP0
+        0x63 => 83,  // KEY_KPDOT
         _ => return None,
     })
 }
@@ -192,6 +211,23 @@ pub fn evdev_to_hid(evdev_code: u32) -> Option<u32> {
         54 => 0xE5,
         100 => 0xE6,
         126 => 0xE7,
+        69 => 0x53,
+        98 => 0x54,
+        55 => 0x55,
+        74 => 0x56,
+        78 => 0x57,
+        96 => 0x58,
+        79 => 0x59,
+        80 => 0x5A,
+        81 => 0x5B,
+        75 => 0x5C,
+        76 => 0x5D,
+        77 => 0x5E,
+        71 => 0x5F,
+        72 => 0x60,
+        73 => 0x61,
+        82 => 0x62,
+        83 => 0x63,
         _ => return None,
     })
 }
@@ -361,6 +397,26 @@ pub fn hid_to_macos(hid_usage: u32) -> Option<u16> {
         0xE5 => 0x3C, // Right Shift
         0xE6 => 0x3D, // Right Option/Alt
         0xE7 => 0x36, // Right Command/GUI
+        // Keypad. Values are the kVK_ANSI_Keypad* codes Deskflow uses
+        // (Clear is 0x47). A host keyboard's number pad must survive
+        // even when this Mac has no pad of its own.
+        0x53 => 0x47,
+        0x54 => 0x4B,
+        0x55 => 0x43,
+        0x56 => 0x4E,
+        0x57 => 0x45,
+        0x58 => 0x4C,
+        0x59 => 0x53,
+        0x5A => 0x54,
+        0x5B => 0x55,
+        0x5C => 0x56,
+        0x5D => 0x57,
+        0x5E => 0x58,
+        0x5F => 0x59,
+        0x60 => 0x5B,
+        0x61 => 0x5C,
+        0x62 => 0x52,
+        0x63 => 0x41,
         _ => return None,
     })
 }
@@ -445,6 +501,23 @@ pub fn macos_to_hid(keycode: u16) -> Option<u32> {
         0x3C => 0xE5,
         0x3D => 0xE6,
         0x36 => 0xE7,
+        0x47 => 0x53,
+        0x4B => 0x54,
+        0x43 => 0x55,
+        0x4E => 0x56,
+        0x45 => 0x57,
+        0x4C => 0x58,
+        0x53 => 0x59,
+        0x54 => 0x5A,
+        0x55 => 0x5B,
+        0x56 => 0x5C,
+        0x57 => 0x5D,
+        0x58 => 0x5E,
+        0x59 => 0x5F,
+        0x5B => 0x60,
+        0x5C => 0x61,
+        0x52 => 0x62,
+        0x41 => 0x63,
         _ => return None,
     })
 }
@@ -490,6 +563,18 @@ mod tests {
             let mac = hid_to_macos(hid).unwrap_or_else(|| panic!("hid_to_macos missing 0x{hid:02x}"));
             let back = macos_to_hid(mac).unwrap_or_else(|| panic!("macos_to_hid missing keycode 0x{mac:02x}"));
             assert_eq!(back, hid, "macos round-trip mismatch for HID 0x{hid:02x}");
+        }
+    }
+
+    #[test]
+    fn keypad_round_trips_on_evdev_and_macos() {
+        for hid in 0x53..=0x63 {
+            let evdev = hid_to_evdev(hid).unwrap_or_else(|| panic!("hid_to_evdev missing 0x{hid:02x}"));
+            let back = evdev_to_hid(evdev).unwrap_or_else(|| panic!("evdev_to_hid missing {evdev}"));
+            assert_eq!(back, hid, "evdev keypad mismatch for 0x{hid:02x}");
+            let mac = hid_to_macos(hid).unwrap_or_else(|| panic!("hid_to_macos missing 0x{hid:02x}"));
+            let back = macos_to_hid(mac).unwrap_or_else(|| panic!("macos_to_hid missing 0x{mac:02x}"));
+            assert_eq!(back, hid, "macos keypad mismatch for 0x{hid:02x}");
         }
     }
 }

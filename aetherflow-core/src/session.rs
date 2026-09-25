@@ -45,6 +45,25 @@ pub enum SessionRole {
     Client { injector: Arc<dyn InputInject> },
 }
 
+impl SessionRole {
+    /// Upload the host layout on the client. Empty leaves the keymap that
+    /// was already installed. The host ignores this.
+    pub fn apply_host_layout(&self, layout: &str) -> bool {
+        let layout = layout.trim();
+        if layout.is_empty() {
+            return false;
+        }
+        match self {
+            SessionRole::Client { injector } => {
+                let ok = injector.set_keyboard_layout(layout);
+                info!(layout, ok, "applied host keyboard layout");
+                ok
+            }
+            SessionRole::Host { .. } => false,
+        }
+    }
+}
+
 /// Bridges an external subsystem (e.g. `aetherflow-sync`'s file-sync
 /// engine) into the multiplexed session without `aetherflow-core` ever
 /// depending on that subsystem's crate: `to_engine` receives file-related
@@ -290,6 +309,12 @@ async fn run_host_capture_loop(
                         hid_usage,
                         down: matches!(state, KeyState::Pressed),
                     })),
+                }
+            }
+            CaptureEvent::Scroll { dx, dy } => {
+                debug!("capture: Scroll dx={dx} dy={dy}, sending over network");
+                Envelope {
+                    msg: Some(Msg::Scroll(Scroll { dx, dy })),
                 }
             }
         };

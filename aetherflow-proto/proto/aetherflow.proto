@@ -31,6 +31,10 @@ message Hello {
   uint32 width = 3;
   uint32 height = 4;
   uint32 stream_id = 5;
+  // XKB layout of the keyboard on the host, e.g. "us" or "gb" or "us:dvorak".
+  // Empty means the host could not read it. The client then uses a saved
+  // fallback, or "us". Older peers omit this field; that is the same as empty.
+  string keyboard_layout = 6;
 }
 
 message Ping { uint64 ts = 1; }

@@ -17,6 +17,12 @@ pub struct GuiConfig {
     pub role: MachineRole,
     pub edge: String,
     pub clipboard: bool,
+    /// Number pad. Missing file, and a file that omits the field, mean on.
+    #[serde(default = "default_numpad")]
+    pub numpad: bool,
+    /// XKB layout used only when the host does not report one. Empty means us.
+    #[serde(default)]
+    pub keyboard_layout: String,
 }
 
 impl Default for GuiConfig {
@@ -31,8 +37,14 @@ impl Default for GuiConfig {
             role: MachineRole::Client,
             edge: "right".into(),
             clipboard: true,
+            numpad: true,
+            keyboard_layout: String::new(),
         }
     }
+}
+
+fn default_numpad() -> bool {
+    true
 }
 
 impl GuiConfig {

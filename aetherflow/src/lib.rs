@@ -5,6 +5,7 @@
 //! Running `eframe` on a tokio worker stalls the runtime.
 
 pub mod config;
+pub mod layout;
 
 use aetherflow_core::{
     fingerprint_of, AetherClient, AetherServer, CertManager, PairManager, SessionRole,
@@ -54,6 +55,9 @@ pub struct SessionConfig {
     pub edge: Edge,
     pub clipboard: bool,
     pub sync_dir: Option<PathBuf>,
+    /// When true, the injecting side locks NumLock so a number pad on
+    /// the other computer types digits. Install default is true.
+    pub numpad: bool,
 }
 
 pub struct SessionHandle {
@@ -131,7 +135,7 @@ async fn run_configured(
 ) -> Result<()> {
     let dir = data_dir()?;
     let cert_mgr = CertManager::new(dir);
-    let session_role = build_session_role(cfg.role, cfg.edge)?;
+    let session_role = build_session_role(cfg.role, cfg.edge, cfg.numpad)?;
     let clip = build_clipboard(cfg.clipboard)?;
     let (external, _sync_task) = match &cfg.sync_dir {
         Some(dir) => {
@@ -151,6 +155,8 @@ async fn run_configured(
                 addr: cfg.listen_addr.clone(),
             });
             let acceptor = TlsAcceptor::from(Arc::new(cert_mgr.build_server_config()?));
+            let (keyboard_layout, layout_fallback) =
+                crate::layout::hello_layouts(cfg.role == MachineRole::Host);
             let server = AetherServer::new(
                 addr,
                 acceptor,
@@ -158,6 +164,8 @@ async fn run_configured(
                 session_role,
                 clip,
                 external,
+                keyboard_layout,
+                layout_fallback,
             );
             server.run_until(cancel).await
         }
@@ -191,6 +199,7 @@ async fn run_configured(
                 _ = cancel.cancelled() => return Ok(()),
                 msg = peer_conn.stream.next() => msg,
             };
+            let mut reported_layout = String::new();
             if let Some(msg) = hello {
                 let envelope = msg?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
@@ -199,8 +208,12 @@ async fn run_configured(
                         hello.screen_name,
                         hello.protocol_version
                     );
+                    reported_layout = hello.keyboard_layout;
                 }
             }
+            let layout = crate::layout::layout_for_client(&reported_layout);
+            session_role.apply_host_layout(&layout);
+            let (our_layout, _) = crate::layout::hello_layouts(cfg.role == MachineRole::Host);
             peer_conn
                 .stream
                 .send(Envelope {
@@ -210,6 +223,7 @@ async fn run_configured(
                         width: 0,
                         height: 0,
                         stream_id: 0,
+                        keyboard_layout: our_layout,
                     })),
                 })
                 .await?;
@@ -224,7 +238,7 @@ async fn run_configured(
 }
 
 #[cfg(target_os = "linux")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, numpad: bool) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
 
     match role {
@@ -234,6 +248,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
         MachineRole::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;
+            injector.set_numpad(numpad);
             Ok(SessionRole::Client {
                 injector: Arc::new(injector),
             })
@@ -242,7 +257,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
 }
 
 #[cfg(target_os = "macos")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
     match role {
@@ -256,7 +271,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
 }
 
 #[cfg(target_os = "windows")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
     match role {
@@ -270,7 +285,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_session_role(_role: MachineRole, _edge: Edge) -> Result<SessionRole> {
+fn build_session_role(_role: MachineRole, _edge: Edge, _numpad: bool) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }
 
