@@ -201,8 +201,36 @@ static void registry_global(void *data, struct wl_registry *registry,
     }
 }
 
+/* libwayland aborts the process if this slot is NULL. A screen going
+ * away (or a brief "no outputs" flicker) sends opcode 1. Drop our
+ * copy of that output and keep dispatching. */
+static void registry_global_remove(void *data, struct wl_registry *registry,
+                                   uint32_t name)
+{
+    (void)registry;
+    struct AetherWaylandCtx *ctx = data;
+    if (!ctx || !ctx->outputs)
+        return;
+    for (int i = 0; i < ctx->output_count; i++) {
+        struct AetherOutputEntry *entry = &ctx->outputs[i];
+        if (entry->global_name != name)
+            continue;
+        if (entry->xdg_output)
+            zxdg_output_v1_destroy(entry->xdg_output);
+        if (entry->output)
+            wl_output_destroy(entry->output);
+        int remain = ctx->output_count - i - 1;
+        if (remain > 0) {
+            memmove(entry, entry + 1, (size_t)remain * sizeof(*entry));
+        }
+        ctx->output_count--;
+        return;
+    }
+}
+
 static const struct wl_registry_listener registry_listener = {
     .global = registry_global,
+    .global_remove = registry_global_remove,
 };
 
 AetherWaylandCtx* aether_wayland_connect(void)
