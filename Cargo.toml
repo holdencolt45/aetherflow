@@ -10,6 +10,7 @@ members = [
     "aetherflow-proto",
     "aetherflow-sync",
     "aetherflow-gui",
+    "aetherflow-install",
 ]
 
 [workspace.dependencies]

@@ -14,6 +14,13 @@ install -Dm644 packaging/linux/aetherflow-gui.desktop ~/.local/share/application
 
 Do not run it as a systemd system service. A system service has no desktop session, so it cannot see the pointer.
 
+The installer detects the desktop. On Hyprland it can copy the current driver. On KDE Plasma, GNOME, and COSMIC it stops and installs nothing. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan.
+
+```sh
+cargo build -p aetherflow-install
+./target/debug/aetherflow-install --role client
+```
+
 ## macOS
 
 Build on the Mac, in Terminal (the graphical session), then:

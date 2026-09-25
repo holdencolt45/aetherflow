@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aetherflow-install"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+]
+
+[[package]]
 name = "aetherflow-platform"
 version = "0.1.0"
 dependencies = [
