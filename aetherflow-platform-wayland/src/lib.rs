@@ -76,7 +76,7 @@ use async_trait::async_trait;
 use futures::stream;
 use std::collections::HashSet;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -157,10 +157,13 @@ extern "C" {
 
     fn aether_edge_capture_create() -> *mut EdgeCaptureOpaque;
     fn aether_edge_capture_destroy(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_enter_fraction(ec: *const EdgeCaptureOpaque, out: *mut f64) -> bool;
+    fn aether_edge_capture_release_at(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, along_frac: f64);
     fn aether_edge_capture_start(
         ec: *mut EdgeCaptureOpaque,
         ctx: *mut CtxOpaque,
         edge: u32,
+        output_id: u32,
         callback: extern "C" fn(bool, i32, *mut c_void),
         user_data: *mut c_void,
     ) -> bool;
@@ -243,8 +246,81 @@ struct RawState {
     motion_scale: f64,
     scale_rem_x: f64,
     scale_rem_y: f64,
+    /// Set by `enter_at`; while `Some`, motion is tracked so we notice the
+    /// pointer being pushed back over the edge it came in on.
+    entry: Option<EntryTrack>,
+    return_tx: mpsc::UnboundedSender<i32>,
+    /// User setting: compensate Mac pointer acceleration at all.
+    flatten_setting: bool,
+    /// Whether the host's motion carries a Mac acceleration curve. True
+    /// until the handshake says otherwise, which keeps the old behaviour
+    /// for peers that predate `Hello.platform`.
+    host_flattens: bool,
 }
 unsafe impl Send for RawState {}
+
+/// Tracks where the pointer is on this machine after being handed over,
+/// in the compositor's bounding box, so a push back over the entry edge
+/// can be detected without asking the compositor for the pointer position.
+struct EntryTrack {
+    /// The *host's* crossed edge: 0=Right, 1=Left, 2=Top, 3=Bottom.
+    host_edge: i32,
+    x: f64,
+    y: f64,
+    x_extent: f64,
+    y_extent: f64,
+}
+
+impl EntryTrack {
+    /// Applies a motion. Returns the fraction (0..=10000) along the entry
+    /// edge if the pointer was pushed back over it.
+    fn apply(&mut self, dx: f64, dy: f64) -> Option<i32> {
+        self.x += dx;
+        self.y += dy;
+        // The entry edge is opposite the host's crossed edge.
+        let over = match self.host_edge {
+            0 => self.x < 0.0,
+            1 => self.x > self.x_extent - 1.0,
+            2 => self.y > self.y_extent - 1.0,
+            _ => self.y < 0.0,
+        };
+        if over {
+            let along = match self.host_edge {
+                0 | 1 => self.y / self.y_extent,
+                _ => self.x / self.x_extent,
+            };
+            return Some((along.clamp(0.0, 1.0) * 10_000.0).round() as i32);
+        }
+        self.x = self.x.clamp(0.0, self.x_extent - 1.0);
+        self.y = self.y.clamp(0.0, self.y_extent - 1.0);
+        None
+    }
+}
+
+/// Whether a host of this OS sends motion that carries a Mac acceleration
+/// curve. An empty name is a peer that predates `Hello.platform`, which
+/// kept the flattening, so it still gets it.
+fn platform_flattens(platform: &str) -> bool {
+    platform.is_empty() || platform == "macos"
+}
+
+/// Releases every held key/button on the virtual devices.
+fn release_held(state: &mut RawState) {
+    let time = current_time_ms();
+    if !state.pointer.is_null() {
+        let held: Vec<u32> = state.held_buttons.drain().collect();
+        for code in held {
+            unsafe { aether_pointer_button(state.pointer, time, code, false) };
+        }
+        unsafe { aether_pointer_frame(state.pointer) };
+    }
+    if !state.keyboard.is_null() {
+        let held: Vec<u32> = state.held_keys.drain().collect();
+        for key in held {
+            unsafe { aether_keyboard_key(state.keyboard, time, key, false) };
+        }
+    }
+}
 
 fn current_time_ms() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -381,6 +457,7 @@ fn flatten_mac_accel(dx: i32, dy: i32) -> (f64, f64) {
 
 pub struct WaylandInjector {
     state: Mutex<RawState>,
+    return_rx: Mutex<Option<mpsc::UnboundedReceiver<i32>>>,
     pub protocols: AvailableProtocols,
 }
 
@@ -431,6 +508,7 @@ impl WaylandInjector {
             std::ptr::null_mut()
         };
 
+        let (return_tx, return_rx) = mpsc::unbounded_channel();
         Ok(Self {
             state: Mutex::new(RawState {
                 ctx,
@@ -441,9 +519,22 @@ impl WaylandInjector {
                 motion_scale: 1.0,
                 scale_rem_x: 0.0,
                 scale_rem_y: 0.0,
+                entry: None,
+                return_tx,
+                flatten_setting: true,
+                host_flattens: true,
             }),
+            return_rx: Mutex::new(Some(return_rx)),
             protocols,
         })
+    }
+}
+
+impl WaylandInjector {
+    /// Turns Mac-acceleration compensation on or off. On (the default)
+    /// only takes effect when the host is a Mac, or does not say.
+    pub fn set_flatten_mac_accel(&self, on: bool) {
+        self.state.lock().unwrap().flatten_setting = on;
     }
 }
 
@@ -474,7 +565,11 @@ impl InputInject for WaylandInjector {
         // Mac deltas are already accelerated. This machine's pointer is
         // flat, so a flick would outrun a slow move. Compress the gain
         // on large per-event deltas; small moves stay 1:1.
-        let (fx, fy) = flatten_mac_accel(dx, dy);
+        let (fx, fy) = if state.flatten_setting && state.host_flattens {
+            flatten_mac_accel(dx, dy)
+        } else {
+            (dx as f64, dy as f64)
+        };
         let sx = fx * state.motion_scale + state.scale_rem_x;
         let sy = fy * state.motion_scale + state.scale_rem_y;
         let ox = sx.trunc();
@@ -487,6 +582,15 @@ impl InputInject for WaylandInjector {
         unsafe {
             aether_pointer_motion(state.pointer, current_time_ms(), ox, oy);
             aether_pointer_frame(state.pointer);
+        }
+        if let Some(track) = state.entry.as_mut() {
+            if let Some(along_bp) = track.apply(ox, oy) {
+                // Pushed back over the entry edge: hand control back, and
+                // release anything held since the host stops sending.
+                state.entry = None;
+                release_held(&mut state);
+                let _ = state.return_tx.send(along_bp);
+            }
         }
         Ok(())
     }
@@ -546,30 +650,19 @@ impl InputInject for WaylandInjector {
 
     async fn release_all(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let time = current_time_ms();
-
-        if !state.pointer.is_null() {
-            let held: Vec<u32> = state.held_buttons.drain().collect();
-            for code in held {
-                unsafe {
-                    aether_pointer_button(state.pointer, time, code, false);
-                }
-            }
-            unsafe {
-                aether_pointer_frame(state.pointer);
-            }
-        }
-
-        if !state.keyboard.is_null() {
-            let held: Vec<u32> = state.held_keys.drain().collect();
-            for key in held {
-                unsafe {
-                    aether_keyboard_key(state.keyboard, time, key, false);
-                }
-            }
-        }
-
+        state.entry = None;
+        release_held(&mut state);
         Ok(())
+    }
+
+    fn take_return_events(&self) -> Option<mpsc::UnboundedReceiver<i32>> {
+        self.return_rx.lock().unwrap().take()
+    }
+
+    fn set_host_platform(&self, platform: &str) {
+        let flattens = platform_flattens(platform);
+        self.state.lock().unwrap().host_flattens = flattens;
+        info!(platform, flattens, "host platform noted for motion handling");
     }
 
     async fn enter_at(&self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
@@ -582,6 +675,13 @@ impl InputInject for WaylandInjector {
         state.motion_scale = scale;
         state.scale_rem_x = 0.0;
         state.scale_rem_y = 0.0;
+        state.entry = Some(EntryTrack {
+            host_edge,
+            x: x as f64,
+            y: y as f64,
+            x_extent: x_extent as f64,
+            y_extent: y_extent as f64,
+        });
         unsafe {
             aether_pointer_motion_absolute(
                 state.pointer,
@@ -917,7 +1017,30 @@ mod capture {
                 cap_state.last_y = cy as i32;
                 drop(cap_state);
 
-                Some(CaptureEvent::Enter { x: cx as i32, y: cy as i32, host_w: 0, host_h: 0 })
+                // Wire semantics (see the client's enter_at): x = how far
+                // along the crossed edge, 0..=10000; y = the host edge that
+                // was crossed, 0=Right 1=Left 2=Top 3=Bottom (the C edge
+                // ids are 0=top 1=bottom 2=left 3=right). host_w/h = size
+                // of the crossed monitor, for motion scaling.
+                let mut frac = 0.5f64;
+                unsafe { aether_edge_capture_enter_fraction(ec, &mut frac) };
+                let wire_edge = match edge {
+                    0 => 2,
+                    1 => 3,
+                    2 => 1,
+                    _ => 0,
+                };
+                let (mon_w, mon_h) = layout
+                    .monitors
+                    .get(target_idx)
+                    .map(|m| (m.width as i32, m.height as i32))
+                    .unwrap_or((0, 0));
+                Some(CaptureEvent::Enter {
+                    x: (frac * 10_000.0).round() as i32,
+                    y: wire_edge,
+                    host_w: mon_w,
+                    host_h: mon_h,
+                })
             }
         } else {
             unsafe { aether_edge_capture_unlock_pointer(ec) };
@@ -1037,7 +1160,13 @@ mod capture {
         // in aetherflow-platform for why this exists (bare "true outer
         // edge" is ambiguous: a single monitor already has 4 of them).
         edge: Edge,
+        // Pending "peer returned control" request (along_bp), or
+        // NO_RELEASE. Handled on the dispatch thread, which owns the
+        // Wayland objects.
+        release_request: Arc<AtomicI32>,
     }
+
+    const NO_RELEASE: i32 = i32::MIN;
 
     impl Default for WaylandCapture {
         fn default() -> Self {
@@ -1046,6 +1175,7 @@ mod capture {
                 thread: Mutex::new(None),
                 rx: Mutex::new(None),
                 edge: Edge::default(),
+                release_request: Arc::new(AtomicI32::new(NO_RELEASE)),
             }
         }
     }
@@ -1071,6 +1201,7 @@ mod capture {
             let running = self.running.clone();
             running.store(true, Ordering::SeqCst);
             let running_for_thread = running.clone();
+            let release_request = self.release_request.clone();
             let edge = self.edge;
 
             // NOTE: virtual desktop layout can't be built yet -- it needs a
@@ -1163,11 +1294,23 @@ mod capture {
                 // right surface's pointer.
                 let mut any_ok = false;
 
+                // With several monitors the strip must sit on the outermost
+                // one in this direction, or it lands on an interior edge.
+                let output_id = layout
+                    .monitors
+                    .get(layout.monitor_at_edge(configured_edge_id as i32))
+                    .map(|m| {
+                        info!(monitor = %m.name, "pinning edge strip to outermost monitor");
+                        m.id
+                    })
+                    .unwrap_or(0);
+
                 let ok = unsafe {
                     aether_edge_capture_start(
                         ec,
                         ctx,
                         configured_edge_id,
+                        output_id,
                         edge_capture_trampoline,
                         cb_ctx_ptr,
                     )
@@ -1207,7 +1350,19 @@ mod capture {
 
                 // Dispatch loop.
                 while running.load(Ordering::SeqCst) {
-                    let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 200) };
+                    let along_bp = release_request.swap(NO_RELEASE, Ordering::SeqCst);
+                    if along_bp != NO_RELEASE {
+                        // The peer pushed back over its entry edge: unlock
+                        // the pointer and put it back on our capture edge.
+                        let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
+                        unsafe {
+                            aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
+                        }
+                        cb_ctx.state.lock().unwrap().entered = false;
+                        info!(along_bp, "released pointer back to the local desktop");
+                    }
+                    // Short timeout so a release request is picked up promptly.
+                    let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 25) };
                     if ret < 0 {
                         break;
                     }
@@ -1264,6 +1419,11 @@ mod capture {
                 Some(rx) => Box::pin(UnboundedReceiverStream::new(rx)),
                 None => Box::pin(stream::empty()),
             }
+        }
+
+        async fn release(&self, along_bp: i32) -> Result<()> {
+            self.release_request.store(along_bp.clamp(0, 10_000), Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -1631,5 +1791,53 @@ impl Clipboard for WaylandClipboard {
         } else {
             Err(anyhow!("clipboard write failed (data-control manager unavailable?)"))
         }
+    }
+}
+
+#[cfg(test)]
+mod entry_track_tests {
+    use super::{platform_flattens, EntryTrack};
+
+    #[test]
+    fn only_mac_or_unknown_hosts_get_flattened_motion() {
+        assert!(platform_flattens("macos"));
+        assert!(platform_flattens("")); // older peer, keep the old behaviour
+        assert!(!platform_flattens("linux"));
+        assert!(!platform_flattens("windows"));
+    }
+
+    fn track(host_edge: i32, x: f64, y: f64) -> EntryTrack {
+        EntryTrack { host_edge, x, y, x_extent: 1920.0, y_extent: 1080.0 }
+    }
+
+    #[test]
+    fn host_right_edge_returns_when_pushed_off_our_left() {
+        let mut t = track(0, 8.0, 540.0);
+        assert_eq!(t.apply(100.0, 0.0), None);
+        assert_eq!(t.apply(-100.0, 0.0), None); // back at x=8
+        assert_eq!(t.apply(-9.0, 0.0), Some(5000)); // past x=0, halfway down
+    }
+
+    #[test]
+    fn other_edges_do_not_trigger_a_return() {
+        let mut t = track(0, 8.0, 540.0);
+        assert_eq!(t.apply(0.0, 5000.0), None); // clamped at the bottom
+        assert_eq!(t.apply(0.0, -9000.0), None); // clamped at the top
+        assert_eq!(t.apply(5000.0, 0.0), None); // clamped at the far right
+    }
+
+    #[test]
+    fn host_left_edge_returns_off_our_right() {
+        let mut t = track(1, 1912.0, 0.0);
+        assert_eq!(t.apply(-50.0, 0.0), None);
+        assert_eq!(t.apply(200.0, 0.0), Some(0));
+    }
+
+    #[test]
+    fn host_top_and_bottom_edges() {
+        let mut bottom_of_us = track(2, 960.0, 1072.0);
+        assert_eq!(bottom_of_us.apply(0.0, 20.0), Some(5000));
+        let mut top_of_us = track(3, 480.0, 8.0);
+        assert_eq!(top_of_us.apply(0.0, -20.0), Some(2500));
     }
 }

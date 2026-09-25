@@ -65,6 +65,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 stream_id: 0,
+                platform: "macos".into(),
             })),
         };
 

@@ -106,6 +106,7 @@ impl App {
             role: self.cfg.role,
             edge,
             clipboard: self.cfg.clipboard,
+            flatten_mac_accel: self.cfg.flatten_mac_accel,
             sync_dir: None,
         };
         self.session = Some(spawn_session(cfg, &self.rt));
@@ -209,6 +210,15 @@ impl eframe::App for App {
             ui.separator();
             layout::show(ui, &mut self.cfg.edge, &mut self.layout_drag);
             ui.checkbox(&mut self.cfg.clipboard, "Clipboard");
+            ui.add_enabled(
+                self.cfg.role == MachineRole::Client,
+                egui::Checkbox::new(&mut self.cfg.flatten_mac_accel, "Flatten Mac pointer acceleration"),
+            )
+            .on_hover_text(
+                "For a computer being controlled. Softens fast mouse flicks that come from a Mac's \
+                 acceleration curve. It only applies when the host is a Mac; a Linux or Windows \
+                 host is always moved 1:1. Turn off for plain 1:1 motion from every host.",
+            );
 
             ui.separator();
             ui.checkbox(&mut self.show_log, "Log view");

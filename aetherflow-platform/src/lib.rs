@@ -99,6 +99,18 @@ pub trait InputInject: Send + Sync {
     async fn enter_at(&self, _along_bp: i32, _host_edge: i32, _host_w: i32, _host_h: i32) -> Result<()> {
         Ok(())
     }
+    /// Requests to hand control back to the host, one per time the pointer
+    /// is pushed back over the edge it entered on. Each value is how far
+    /// along that edge it left (0..=10000). Injectors that cannot tell
+    /// return `None`. Called once per session.
+    fn take_return_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<i32>> {
+        None
+    }
+    /// Tells the injector which OS the controlling host runs (`"macos"`,
+    /// `"linux"`, `"windows"`, or empty if the peer did not say), learned
+    /// from the handshake. Lets a driver adapt to the source's pointer
+    /// feel. Default is a no-op.
+    fn set_host_platform(&self, _platform: &str) {}
 }
 
 /// Captures local input at the screen edges (used when this machine is the
@@ -108,6 +120,12 @@ pub trait InputCapture: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     fn event_stream(&self) -> EventStream<CaptureEvent>;
+    /// The peer pushed its pointer back over the entry edge: stop
+    /// capturing and put the local pointer back at `along_bp` (0..=10000)
+    /// along the capture edge. Default is a no-op.
+    async fn release(&self, _along_bp: i32) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Reads/writes the local clipboard and reports change notifications.

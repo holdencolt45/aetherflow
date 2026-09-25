@@ -122,8 +122,26 @@ struct zwp_pointer_constraints_v1 *aether_edge_capture_get_pointer_constraints(c
 // listening for real pointer enter/leave events. `callback` is invoked
 // synchronously from within aether_wayland_dispatch() whenever the
 // pointer crosses in or out of the 1px-wide strip along that edge.
+//
+// `output_id` is the wl_output global name (AetherMonitorInfo.id) of the
+// monitor the strip must sit on, or 0 to let the compositor choose. With
+// several monitors this matters: the strip only touches the desktop's outer
+// edge if it is pinned to the outermost monitor in that direction.
 bool aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
-    enum aether_edge edge, aether_edge_capture_callback callback, void *user_data);
+    enum aether_edge edge, uint32_t output_id,
+    aether_edge_capture_callback callback, void *user_data);
+
+// Looks up the wl_output for a global name (NULL if unknown or id == 0).
+struct wl_output *aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id);
+
+// Fraction (0..1) along the strip's long axis where the pointer last
+// entered it. Returns false if unknown.
+bool aether_edge_capture_enter_fraction(const struct edge_capture *ec, double *out);
+
+// Ends the pointer lock and puts the cursor back on the strip at
+// `along_frac` (0..1) along its long axis, for handing control back from
+// the peer.
+void aether_edge_capture_release_at(struct edge_capture *ec, AetherWaylandCtx *ctx, double along_frac);
 
 // Real mouse-button and keyboard capture while the pointer has entered the
 // capture surface. Buttons come from the same wl_pointer already bound in

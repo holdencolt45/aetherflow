@@ -366,3 +366,13 @@ int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms)
     if (wl_display_read_events(ctx->display) < 0) return -1;
     return wl_display_dispatch_pending(ctx->display);
 }
+
+struct wl_output *
+aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id)
+{
+    if (!ctx || id == 0) return NULL;
+    for (int i = 0; i < ctx->output_count; i++) {
+        if (ctx->outputs[i].global_name == id) return ctx->outputs[i].output;
+    }
+    return NULL;
+}

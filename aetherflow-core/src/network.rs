@@ -138,6 +138,7 @@ impl AetherServer {
                     width: 0,
                     height: 0,
                     stream_id: 0,
+                    platform: crate::session::local_platform().into(),
                 })),
             })
             .await?;
@@ -146,9 +147,10 @@ impl AetherServer {
             let envelope = msg?;
             if let Some(Msg::Hello(hello)) = envelope.msg {
                 info!(
-                    "Peer identified as '{}' (protocol v{})",
-                    hello.screen_name, hello.protocol_version
+                    "Peer identified as '{}' (protocol v{}, platform '{}')",
+                    hello.screen_name, hello.protocol_version, hello.platform
                 );
+                role.note_peer_platform(&hello.platform);
             }
         }
 

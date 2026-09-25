@@ -9,4 +9,4 @@ pub use codec::AetherCodec;
 pub use crypto::{fingerprint_of, CertManager};
 pub use network::{AetherClient, AetherServer, Peer};
 pub use pairing::PairManager;
-pub use session::{mouse_button_envelope, ExternalBridge, SessionRole};
+pub use session::{local_platform, mouse_button_envelope, ExternalBridge, SessionRole};

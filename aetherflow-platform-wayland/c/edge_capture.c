@@ -89,6 +89,15 @@ struct edge_capture {
      * of guessing. */
     int edge;
 
+    /* Monitor this strip is pinned to (NULL = compositor's choice). */
+    struct wl_output *output;
+
+    /* Surface-local position of the last real pointer enter, and the
+     * strip's configured size -- lets the caller work out how far along
+     * the edge the crossing happened. */
+    double enter_sx, enter_sy;
+    uint32_t surf_w, surf_h;
+
     /* Button/key capture callbacks (registered via watch_button/watch_key) */
     aether_button_callback button_callback;
     void *button_user_data;
@@ -173,7 +182,7 @@ aether_edge_capture_attach_layer(struct edge_capture *ec,
      * ZWLR_LAYER_SHELL_V1_LAYER_TOP is the enum value for the top layer. */
     ec->layer_surface =
         zwlr_layer_shell_v1_get_layer_surface(ec->layer_shell, surface,
-            NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "aetherflow-edge");
+            ec->output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "aetherflow-edge");
     if (!ec->layer_surface) return false;
 
     /* Attach the layer surface listener */
@@ -225,6 +234,11 @@ handle_layer_surface_configure(void *data,
 
     /* Required: acknowledge the configure event */
     zwlr_layer_surface_v1_ack_configure(surface, serial);
+
+    if (ec) {
+        ec->surf_w = width;
+        ec->surf_h = height;
+    }
 
     if (!ec || !ec->shm || !ec->surface) return;
     if (width == 0) width = 1;
@@ -356,6 +370,8 @@ handle_pointer_enter(void *data, struct wl_pointer *pointer,
         return;
     }
 
+    ec->enter_sx = wl_fixed_to_double(sx);
+    ec->enter_sy = wl_fixed_to_double(sy);
     ec->pointer_entered = true;
     if (ec->callback) ec->callback(true, ec->edge, ec->callback_user_data);
 }
@@ -420,12 +436,14 @@ static const struct wl_pointer_listener pointer_listener = {
 
 bool
 aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
-    enum aether_edge edge, aether_edge_capture_callback callback, void *user_data)
+    enum aether_edge edge, uint32_t output_id,
+    aether_edge_capture_callback callback, void *user_data)
 {
     if (!ec || !ctx) return false;
     if (!ctx->compositor || !ctx->layer_shell || !ctx->seat) return false;
 
     ec->edge = (int)edge;
+    ec->output = aether_wayland_output_by_id(ctx, output_id);
     ec->layer_shell = ctx->layer_shell;
     ec->shm = ctx->shm;
 
@@ -668,6 +686,41 @@ aether_edge_capture_unlock_pointer(struct edge_capture *ec)
     ec->motion_cb = NULL;
     ec->motion_user_data = NULL;
     ec->lock_active = false;
+}
+
+bool
+aether_edge_capture_enter_fraction(const struct edge_capture *ec, double *out)
+{
+    if (!ec || !out) return false;
+    bool vertical = (ec->edge == AETHER_EDGE_LEFT || ec->edge == AETHER_EDGE_RIGHT);
+    double span = vertical ? (double)ec->surf_h : (double)ec->surf_w;
+    double pos = vertical ? ec->enter_sy : ec->enter_sx;
+    if (span <= 1.0) return false;
+    double f = pos / span;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    *out = f;
+    return true;
+}
+
+void
+aether_edge_capture_release_at(struct edge_capture *ec, AetherWaylandCtx *ctx, double along_frac)
+{
+    if (!ec) return;
+    if (ec->locked_pointer && ec->surface && ec->surf_w > 0 && ec->surf_h > 0) {
+        if (along_frac < 0.0) along_frac = 0.0;
+        if (along_frac > 1.0) along_frac = 1.0;
+        bool vertical = (ec->edge == AETHER_EDGE_LEFT || ec->edge == AETHER_EDGE_RIGHT);
+        double x = vertical ? ec->surf_w / 2.0 : along_frac * ec->surf_w;
+        double y = vertical ? along_frac * ec->surf_h : ec->surf_h / 2.0;
+        /* The hint is double-buffered: it takes effect when the lock is
+         * released, after this commit. */
+        zwp_locked_pointer_v1_set_cursor_position_hint(ec->locked_pointer,
+            wl_fixed_from_double(x), wl_fixed_from_double(y));
+        wl_surface_commit(ec->surface);
+    }
+    aether_edge_capture_unlock_pointer(ec);
+    if (ctx && ctx->display) wl_display_flush(ctx->display);
 }
 
 bool

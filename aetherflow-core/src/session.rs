@@ -45,6 +45,21 @@ pub enum SessionRole {
     Client { injector: Arc<dyn InputInject> },
 }
 
+impl SessionRole {
+    /// Passes the peer's OS (from its `Hello`) to the injector, if this
+    /// machine is the one being controlled.
+    pub fn note_peer_platform(&self, platform: &str) {
+        if let SessionRole::Client { injector } = self {
+            injector.set_host_platform(platform);
+        }
+    }
+}
+
+/// OS name sent in `Hello.platform`: "linux", "macos" or "windows".
+pub fn local_platform() -> &'static str {
+    std::env::consts::OS
+}
+
 /// Bridges an external subsystem (e.g. `aetherflow-sync`'s file-sync
 /// engine) into the multiplexed session without `aetherflow-core` ever
 /// depending on that subsystem's crate: `to_engine` receives file-related
@@ -147,6 +162,22 @@ where
         SessionRole::Host { .. } => None,
     };
 
+    // Client role: tell the host when the pointer is pushed back over the
+    // edge it entered on, so the host can take control back.
+    let return_task = injector.as_ref().and_then(|inj| inj.take_return_events()).map(|mut rx| {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            while let Some(along_bp) = rx.recv().await {
+                let envelope = Envelope {
+                    msg: Some(Msg::Leave(Leave { along_bp })),
+                };
+                if out_tx.send(envelope).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
     // Pump the external engine's outbound envelopes (e.g. file-sync
     // manifests/chunks) into the same writer queue as everything else.
     let (external_in, external_pump_task) = if let Some(bridge) = external {
@@ -204,6 +235,12 @@ where
             _ => {
                 if let Some(injector) = &injector {
                     handle_input_envelope(envelope, injector).await;
+                } else if let (SessionRole::Host { capture }, Some(Msg::Leave(leave))) = (&role, &envelope.msg) {
+                    // The client pushed back over its entry edge.
+                    info!("client returned control (along_bp={})", leave.along_bp);
+                    if let Err(e) = capture.release(leave.along_bp).await {
+                        warn!("capture release failed: {e}");
+                    }
                 }
             }
         }
@@ -224,6 +261,9 @@ where
 
     drop(out_tx);
     if let Some(t) = capture_task {
+        t.abort();
+    }
+    if let Some(t) = return_task {
         t.abort();
     }
     if let Some(t) = clip_watch_task {
@@ -258,7 +298,7 @@ async fn run_host_capture_loop(
             CaptureEvent::Leave => {
                 debug!("capture: Leave, sending over network");
                 Envelope {
-                    msg: Some(Msg::Leave(Leave {})),
+                    msg: Some(Msg::Leave(Leave { along_bp: 0 })),
                 }
             }
             CaptureEvent::Motion { dx, dy } => {

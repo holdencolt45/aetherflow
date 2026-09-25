@@ -31,6 +31,8 @@ message Hello {
   uint32 width = 3;
   uint32 height = 4;
   uint32 stream_id = 5;
+  // OS of the sender: "macos", "linux", "windows". Empty from older peers.
+  string platform = 6;
 }
 
 message Ping { uint64 ts = 1; }
@@ -45,7 +47,10 @@ message Enter {
   int32 host_w = 3;
   int32 host_h = 4;
 }
-message Leave {}
+// Host -> client: the host's pointer left the capture edge (informational).
+// Client -> host: hand control back; `along_bp` is how far along the edge
+// the pointer left, 0..=10000, so the host can place its pointer there.
+message Leave { int32 along_bp = 1; }
 
 message MouseMove { int32 dx = 1; int32 dy = 2; }
 message MouseButton { uint32 button = 1; bool down = 2; }

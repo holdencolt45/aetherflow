@@ -53,6 +53,8 @@ pub struct SessionConfig {
     pub role: MachineRole,
     pub edge: Edge,
     pub clipboard: bool,
+    /// Compensate Mac pointer acceleration when a Mac is the host.
+    pub flatten_mac_accel: bool,
     pub sync_dir: Option<PathBuf>,
 }
 
@@ -131,7 +133,7 @@ async fn run_configured(
 ) -> Result<()> {
     let dir = data_dir()?;
     let cert_mgr = CertManager::new(dir);
-    let session_role = build_session_role(cfg.role, cfg.edge)?;
+    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel)?;
     let clip = build_clipboard(cfg.clipboard)?;
     let (external, _sync_task) = match &cfg.sync_dir {
         Some(dir) => {
@@ -195,10 +197,12 @@ async fn run_configured(
                 let envelope = msg?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
                     tracing::info!(
-                        "Peer identified as '{}' (protocol v{})",
+                        "Peer identified as '{}' (protocol v{}, platform '{}')",
                         hello.screen_name,
-                        hello.protocol_version
+                        hello.protocol_version,
+                        hello.platform
                     );
+                    session_role.note_peer_platform(&hello.platform);
                 }
             }
             peer_conn
@@ -210,6 +214,7 @@ async fn run_configured(
                         width: 0,
                         height: 0,
                         stream_id: 0,
+                        platform: aetherflow_core::local_platform().into(),
                     })),
                 })
                 .await?;
@@ -224,7 +229,7 @@ async fn run_configured(
 }
 
 #[cfg(target_os = "linux")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
 
     match role {
@@ -234,15 +239,29 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
         MachineRole::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;
-            Ok(SessionRole::Client {
-                injector: Arc::new(injector),
-            })
+            // KWin (KDE Plasma) does not expose the virtual pointer/keyboard
+            // protocols; fall back to /dev/uinput, which works anywhere.
+            if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
+                injector.set_flatten_mac_accel(flatten_mac_accel);
+                Ok(SessionRole::Client {
+                    injector: Arc::new(injector),
+                })
+            } else {
+                tracing::warn!(
+                    "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
+                );
+                let uinput = aetherflow_platform_uinput::UinputInjector::new()
+                    .context("no compositor input protocols, and /dev/uinput is unavailable")?;
+                Ok(SessionRole::Client {
+                    injector: Arc::new(uinput),
+                })
+            }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
     match role {
@@ -256,7 +275,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
 }
 
 #[cfg(target_os = "windows")]
-fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
+fn build_session_role(role: MachineRole, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
     match role {
@@ -270,7 +289,7 @@ fn build_session_role(role: MachineRole, edge: Edge) -> Result<SessionRole> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_session_role(_role: MachineRole, _edge: Edge) -> Result<SessionRole> {
+fn build_session_role(_role: MachineRole, _edge: Edge, _flatten_mac_accel: bool) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }
 
