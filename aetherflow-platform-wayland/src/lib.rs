@@ -76,7 +76,7 @@ use async_trait::async_trait;
 use futures::stream;
 use std::collections::HashSet;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -158,15 +158,19 @@ extern "C" {
         layout: *const i8,
         variant: *const i8,
     ) -> bool;
+    fn aether_keyboard_set_locked_modifiers(kb: *mut KeyboardOpaque, num_lock: bool, caps_lock: bool);
     #[allow(dead_code)]
     fn aether_keyboard_upload_keymap(kb: *mut KeyboardOpaque, data: *const u8, size: u32) -> bool;
 
     fn aether_edge_capture_create() -> *mut EdgeCaptureOpaque;
     fn aether_edge_capture_destroy(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_enter_fraction(ec: *const EdgeCaptureOpaque, out: *mut f64) -> bool;
+    fn aether_edge_capture_release_at(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, along_frac: f64);
     fn aether_edge_capture_start(
         ec: *mut EdgeCaptureOpaque,
         ctx: *mut CtxOpaque,
         edge: u32,
+        output_id: u32,
         callback: extern "C" fn(bool, i32, *mut c_void),
         user_data: *mut c_void,
     ) -> bool;
@@ -175,10 +179,21 @@ extern "C" {
         callback: extern "C" fn(u32, bool, *mut c_void),
         user_data: *mut c_void,
     );
+    fn aether_edge_capture_watch_axis(
+        ec: *mut EdgeCaptureOpaque,
+        callback: extern "C" fn(f64, f64, *mut c_void),
+        user_data: *mut c_void,
+    );
     fn aether_edge_capture_watch_key(
         ec: *mut EdgeCaptureOpaque,
         ctx: *mut CtxOpaque,
         callback: extern "C" fn(u32, bool, *mut c_void),
+        user_data: *mut c_void,
+    );
+    fn aether_edge_capture_watch_modifiers(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        callback: extern "C" fn(bool, bool, *mut c_void),
         user_data: *mut c_void,
     );
     // NOTE: aether_wayland_dispatch() (blocking variant) exists in the C API
@@ -193,6 +208,7 @@ extern "C" {
         user_data: *mut c_void,
     ) -> bool;
     fn aether_edge_capture_unlock_pointer(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_has_keyboard_focus(ec: *const EdgeCaptureOpaque) -> bool;
     // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
     // needed on the Rust side -- lock/unlock calls are driven entirely by
     // the Enter/Leave trampoline, which doesn't need to query lock state.
@@ -249,11 +265,84 @@ struct RawState {
     motion_scale: f64,
     scale_rem_x: f64,
     scale_rem_y: f64,
+    /// Set by `enter_at`; while `Some`, motion is tracked so we notice the
+    /// pointer being pushed back over the edge it came in on.
+    entry: Option<EntryTrack>,
+    return_tx: mpsc::UnboundedSender<i32>,
+    /// User setting: compensate Mac pointer acceleration at all.
+    flatten_setting: bool,
+    /// Whether the host's motion carries a Mac acceleration curve. True
+    /// until the handshake says otherwise, which keeps the old behaviour
+    /// for peers that predate `Hello.platform`.
+    host_flattens: bool,
     /// Last number-pad choice. A layout upload replaces the XKB state, so
     /// the lock has to be applied again.
     numpad: bool,
 }
 unsafe impl Send for RawState {}
+
+/// Tracks where the pointer is on this machine after being handed over,
+/// in the compositor's bounding box, so a push back over the entry edge
+/// can be detected without asking the compositor for the pointer position.
+struct EntryTrack {
+    /// The *host's* crossed edge: 0=Right, 1=Left, 2=Top, 3=Bottom.
+    host_edge: i32,
+    x: f64,
+    y: f64,
+    x_extent: f64,
+    y_extent: f64,
+}
+
+impl EntryTrack {
+    /// Applies a motion. Returns the fraction (0..=10000) along the entry
+    /// edge if the pointer was pushed back over it.
+    fn apply(&mut self, dx: f64, dy: f64) -> Option<i32> {
+        self.x += dx;
+        self.y += dy;
+        // The entry edge is opposite the host's crossed edge.
+        let over = match self.host_edge {
+            0 => self.x < 0.0,
+            1 => self.x > self.x_extent - 1.0,
+            2 => self.y > self.y_extent - 1.0,
+            _ => self.y < 0.0,
+        };
+        if over {
+            let along = match self.host_edge {
+                0 | 1 => self.y / self.y_extent,
+                _ => self.x / self.x_extent,
+            };
+            return Some((along.clamp(0.0, 1.0) * 10_000.0).round() as i32);
+        }
+        self.x = self.x.clamp(0.0, self.x_extent - 1.0);
+        self.y = self.y.clamp(0.0, self.y_extent - 1.0);
+        None
+    }
+}
+
+/// Whether a host of this OS sends motion that carries a Mac acceleration
+/// curve. An empty name is a peer that predates `Hello.platform`, which
+/// kept the flattening, so it still gets it.
+fn platform_flattens(platform: &str) -> bool {
+    platform.is_empty() || platform == "macos"
+}
+
+/// Releases every held key/button on the virtual devices.
+fn release_held(state: &mut RawState) {
+    let time = current_time_ms();
+    if !state.pointer.is_null() {
+        let held: Vec<u32> = state.held_buttons.drain().collect();
+        for code in held {
+            unsafe { aether_pointer_button(state.pointer, time, code, false) };
+        }
+        unsafe { aether_pointer_frame(state.pointer) };
+    }
+    if !state.keyboard.is_null() {
+        let held: Vec<u32> = state.held_keys.drain().collect();
+        for key in held {
+            unsafe { aether_keyboard_key(state.keyboard, time, key, false) };
+        }
+    }
+}
 
 fn current_time_ms() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -390,6 +479,7 @@ fn flatten_mac_accel(dx: i32, dy: i32) -> (f64, f64) {
 
 pub struct WaylandInjector {
     state: Mutex<RawState>,
+    return_rx: Mutex<Option<mpsc::UnboundedReceiver<i32>>>,
     pub protocols: AvailableProtocols,
 }
 
@@ -446,6 +536,7 @@ impl WaylandInjector {
             unsafe { aether_keyboard_set_numlock(keyboard, true) };
         }
 
+        let (return_tx, return_rx) = mpsc::unbounded_channel();
         Ok(Self {
             state: Mutex::new(RawState {
                 ctx,
@@ -456,8 +547,13 @@ impl WaylandInjector {
                 motion_scale: 1.0,
                 scale_rem_x: 0.0,
                 scale_rem_y: 0.0,
+                entry: None,
+                return_tx,
+                flatten_setting: true,
+                host_flattens: true,
                 numpad: true,
             }),
+            return_rx: Mutex::new(Some(return_rx)),
             protocols,
         })
     }
@@ -502,6 +598,14 @@ impl WaylandInjector {
     }
 }
 
+impl WaylandInjector {
+    /// Turns Mac-acceleration compensation on or off. On (the default)
+    /// only takes effect when the host is a Mac, or does not say.
+    pub fn set_flatten_mac_accel(&self, on: bool) {
+        self.state.lock().unwrap().flatten_setting = on;
+    }
+}
+
 impl Drop for WaylandInjector {
     fn drop(&mut self) {
         let state = self.state.lock().unwrap();
@@ -533,7 +637,11 @@ impl InputInject for WaylandInjector {
         // Mac deltas are already accelerated. This machine's pointer is
         // flat, so a flick would outrun a slow move. Compress the gain
         // on large per-event deltas; small moves stay 1:1.
-        let (fx, fy) = flatten_mac_accel(dx, dy);
+        let (fx, fy) = if state.flatten_setting && state.host_flattens {
+            flatten_mac_accel(dx, dy)
+        } else {
+            (dx as f64, dy as f64)
+        };
         let sx = fx * state.motion_scale + state.scale_rem_x;
         let sy = fy * state.motion_scale + state.scale_rem_y;
         let ox = sx.trunc();
@@ -546,6 +654,15 @@ impl InputInject for WaylandInjector {
         unsafe {
             aether_pointer_motion(state.pointer, current_time_ms(), ox, oy);
             aether_pointer_frame(state.pointer);
+        }
+        if let Some(track) = state.entry.as_mut() {
+            if let Some(along_bp) = track.apply(ox, oy) {
+                // Pushed back over the entry edge: hand control back, and
+                // release anything held since the host stops sending.
+                state.entry = None;
+                release_held(&mut state);
+                let _ = state.return_tx.send(along_bp);
+            }
         }
         Ok(())
     }
@@ -605,30 +722,30 @@ impl InputInject for WaylandInjector {
 
     async fn release_all(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let time = current_time_ms();
-
-        if !state.pointer.is_null() {
-            let held: Vec<u32> = state.held_buttons.drain().collect();
-            for code in held {
-                unsafe {
-                    aether_pointer_button(state.pointer, time, code, false);
-                }
-            }
-            unsafe {
-                aether_pointer_frame(state.pointer);
-            }
-        }
-
-        if !state.keyboard.is_null() {
-            let held: Vec<u32> = state.held_keys.drain().collect();
-            for key in held {
-                unsafe {
-                    aether_keyboard_key(state.keyboard, time, key, false);
-                }
-            }
-        }
-
+        state.entry = None;
+        release_held(&mut state);
         Ok(())
+    }
+
+    fn take_return_events(&self) -> Option<mpsc::UnboundedReceiver<i32>> {
+        self.return_rx.lock().unwrap().take()
+    }
+
+    fn set_host_platform(&self, platform: &str) {
+        let flattens = platform_flattens(platform);
+        self.state.lock().unwrap().host_flattens = flattens;
+        info!(platform, flattens, "host platform noted for motion handling");
+    }
+
+    /// Caps Lock follows the host. Num Lock follows the "Number pad"
+    /// setting instead: it is the user's explicit choice, and the host's
+    /// Num Lock would otherwise undo it on every modifier change.
+    fn set_locked_modifiers(&self, _num_lock: bool, caps_lock: bool) {
+        let state = self.state.lock().unwrap();
+        if state.keyboard.is_null() {
+            return;
+        }
+        unsafe { aether_keyboard_set_locked_modifiers(state.keyboard, state.numpad, caps_lock) };
     }
 
     async fn enter_at(&self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
@@ -641,6 +758,13 @@ impl InputInject for WaylandInjector {
         state.motion_scale = scale;
         state.scale_rem_x = 0.0;
         state.scale_rem_y = 0.0;
+        state.entry = Some(EntryTrack {
+            host_edge,
+            x: x as f64,
+            y: y as f64,
+            x_extent: x_extent as f64,
+            y_extent: y_extent as f64,
+        });
         unsafe {
             aether_pointer_motion_absolute(
                 state.pointer,
@@ -753,18 +877,6 @@ mod capture {
             Self { monitors }
         }
 
-        /// Finds which monitor contains the given point.
-        pub fn find_monitor_at_point(&self, x: i32, y: i32) -> Option<usize> {
-            for (idx, monitor) in self.monitors.iter().enumerate() {
-                if x >= monitor.x && x < (monitor.x + monitor.width as i32)
-                    && y >= monitor.y && y < (monitor.y + monitor.height as i32)
-                {
-                    return Some(idx);
-                }
-            }
-            None
-        }
-
         /// Returns the center point of a monitor in virtual desktop coordinates.
         pub fn monitor_center(&self, idx: usize) -> Option<(f64, f64)> {
             let monitor = self.monitors.get(idx)?;
@@ -772,22 +884,6 @@ mod capture {
                 (monitor.x + monitor.width as i32 / 2) as f64,
                 (monitor.y + monitor.height as i32 / 2) as f64,
             ))
-        }
-
-        /// Checks if a point is near any edge of its monitor (within margin).
-        pub fn is_near_edge(&self, monitor_idx: usize, x: f64, y: f64) -> bool {
-            let margin = 5.0; // pixels from edge to trigger capture
-            let monitor = match self.monitors.get(monitor_idx) {
-                Some(m) => m,
-                None => return false,
-            };
-
-            let x_min = monitor.x as f64 + margin;
-            let y_min = monitor.y as f64 + margin;
-            let x_max = (monitor.x + monitor.width as i32) as f64 - margin;
-            let y_max = (monitor.y + monitor.height as i32) as f64 - margin;
-
-            x <= x_min || y <= y_min || x >= x_max || y >= y_max
         }
 
         /// Given a crossed edge (matches C's `enum aether_edge`: 0=top,
@@ -827,59 +923,6 @@ mod capture {
                 .unwrap_or(0)
         }
 
-        /// Finds which adjacent monitor the cursor is moving toward.
-        pub fn find_target_monitor(&self, current_idx: usize, x: f64, y: f64) -> Option<usize> {
-            let current = self.monitors.get(current_idx)?;
-
-            for (idx, monitor) in self.monitors.iter().enumerate() {
-                if idx == current_idx {
-                    continue;
-                }
-
-                // Check if cursor is past the barrier between current and target monitor.
-                let current_right = (current.x + current.width as i32) as f64;
-                let current_bottom = (current.y + current.height as i32) as f64;
-                let current_left = current.x as f64;
-                let current_top = current.y as f64;
-
-                let target_right = (monitor.x + monitor.width as i32) as f64;
-                let target_bottom = (monitor.y + monitor.height as i32) as f64;
-                let target_left = monitor.x as f64;
-                let target_top = monitor.y as f64;
-
-                // Check right barrier (current -> target to the right)
-                if x >= current_right && y >= current_top && y < current_bottom
-                    && x <= target_right && y >= target_top && y < target_bottom
-                {
-                    return Some(idx);
-                }
-
-                // Check left barrier (current -> target to the left)
-                if x <= current_left && y >= current_top && y < current_bottom
-                    && x >= target_left && x <= target_right
-                    && y >= target_top && y < target_bottom
-                {
-                    return Some(idx);
-                }
-
-                // Check bottom barrier (current -> target below)
-                if y >= current_bottom && x >= current_left && x < current_right
-                    && y <= target_bottom && x >= target_left && x < target_right
-                {
-                    return Some(idx);
-                }
-
-                // Check top barrier (current -> target above)
-                if y <= current_top && x >= current_left && x < current_right
-                    && y >= target_top && y <= target_bottom
-                    && x >= target_left && x < target_right
-                {
-                    return Some(idx);
-                }
-            }
-
-            None
-        }
     }
 
     // ========================================================================
@@ -894,6 +937,19 @@ mod capture {
         warp_y: f64,  // Warp center Y
         last_x: i32,  // Last reported cursor X (for delta calculation)
         last_y: i32,  // Last reported cursor Y
+        /// BTN_LEFT events still expected back from our own activation click
+        /// (press + release). They land on the strip after capture has
+        /// started, and would otherwise be forwarded as a real click on the
+        /// peer. Only honored until `swallow_until`, so a click the
+        /// compositor dropped can't eat a later real one.
+        swallow_clicks: u8,
+        swallow_until: Option<std::time::Instant>,
+        /// Fractional scroll pixels not yet sent (the wire carries whole
+        /// pixels; touchpads report fractions).
+        scroll_remainder: (f64, f64),
+        /// evdev keys already reported as unmappable, so each is warned
+        /// about once rather than on every press.
+        unmapped_keys_logged: std::collections::HashSet<u32>,
     }
 
     impl Default for CaptureState {
@@ -904,6 +960,10 @@ mod capture {
                 warp_y: 0.0,
                 last_x: 0,
                 last_y: 0,
+                swallow_clicks: 0,
+                swallow_until: None,
+                scroll_remainder: (0.0, 0.0),
+                unmapped_keys_logged: Default::default(),
             }
         }
     }
@@ -918,6 +978,75 @@ mod capture {
     /// <1ms; 150ms is a generous margin without meaningfully delaying real
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
+
+    const BTN_LEFT: u32 = 0x110;
+
+    /// How long after a synthetic click its press/release may still arrive
+    /// back at our surface; see `CaptureState::swallow_clicks`.
+    const PRIME_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The uinput device the activation click is sent through. It must
+    /// exist well before it's used: a device created and clicked within the
+    /// same few milliseconds (as this used to do) has its events dropped
+    /// because the compositor hasn't registered it yet -- live logs showed
+    /// the synthetic click never once restoring keyboard focus, while a
+    /// real click at the same point always did.
+    #[cfg(target_os = "linux")]
+    static PRIMER: Mutex<Option<evdev::uinput::VirtualDevice>> = Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn init_primer_device() {
+        let mut primer = PRIMER.lock().unwrap();
+        if primer.is_some() {
+            return;
+        }
+        match build_primer_device() {
+            Ok(device) => *primer = Some(device),
+            Err(e) => warn!("failed to create uinput pointer-lock activation device: {e}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn build_primer_device() -> anyhow::Result<evdev::uinput::VirtualDevice> {
+        use evdev::uinput::VirtualDeviceBuilder;
+        use evdev::{AttributeSet, Key, RelativeAxisType};
+
+        // REL_X/REL_Y alongside the button, or libinput may not classify
+        // the device as a pointer and ignore the click.
+        let mut buttons = AttributeSet::<Key>::new();
+        buttons.insert(Key::new(BTN_LEFT as u16));
+        let mut axes = AttributeSet::<RelativeAxisType>::new();
+        axes.insert(RelativeAxisType::REL_X);
+        axes.insert(RelativeAxisType::REL_Y);
+
+        Ok(VirtualDeviceBuilder::new()?
+            .name("AetherFlow pointer-lock activation primer")
+            .with_keys(&buttons)?
+            .with_relative_axes(&axes)?
+            .build()?)
+    }
+
+    /// Click the capture strip so KWin gives it keyboard focus, which it
+    /// requires before granting the pointer lock. See the call site in
+    /// `edge_capture_trampoline`.
+    #[cfg(target_os = "linux")]
+    fn prime_pointer_activation() {
+        use evdev::{EventType, InputEvent};
+        let mut primer = PRIMER.lock().unwrap();
+        let Some(device) = primer.as_mut() else {
+            return;
+        };
+        let mut click = |value| device.emit(&[InputEvent::new(EventType::KEY, BTN_LEFT as u16, value)]);
+        if let Err(e) = click(1).and_then(|_| click(0)) {
+            warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn init_primer_device() {}
+
+    #[cfg(not(target_os = "linux"))]
+    fn prime_pointer_activation() {}
 
     extern "C" fn edge_capture_trampoline(entered: bool, edge: i32, user_data: *mut c_void) {
         // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
@@ -943,6 +1072,37 @@ mod capture {
         // specific one that actually fired, not a shared instance.
         let ec = cb_ctx.ecs.get(edge as usize).copied().unwrap_or(std::ptr::null_mut());
         let event = if entered {
+            // KWin (unlike Hyprland) was observed to never actually confirm
+            // zwp_locked_pointer_v1's 'locked' event -- and so never really
+            // freeze the cursor -- until this capture surface has received
+            // one genuine pointer click; per wlr-layer-shell's spec,
+            // on-demand keyboard focus is only granted "when the user
+            // clicks", and KWin apparently gates the pointer lock on that
+            // same click-driven activation. Live-captured logs showed every
+            // crossing losing the race against real motion until the user
+            // happened to click once, after which locks landed immediately
+            // on every later crossing. This has to fire here (real Enter),
+            // not any earlier -- it's the only point where the real cursor
+            // is confirmed to already be sitting on our own surface, so the
+            // synthetic click can't land on some other window instead.
+            // Only needed on compositors that lack the wlroots
+            // virtual-pointer protocol (the same KWin-shaped case that
+            // already needs the uinput injection fallback) -- Hyprland
+            // grants the lock without this. What KWin actually gates on is
+            // keyboard focus: the strip keeps it until the user clicks
+            // another window, so only click when it has been lost.
+            if unsafe {
+                !aether_wayland_has_virtual_pointer(cb_ctx.ctx)
+                    && !aether_edge_capture_has_keyboard_focus(ec)
+            } {
+                {
+                    let mut cap_state = cb_ctx.state.lock().unwrap();
+                    cap_state.swallow_clicks = 2;
+                    cap_state.swallow_until = Some(std::time::Instant::now() + PRIME_CLICK_WINDOW);
+                }
+                prime_pointer_activation();
+            }
+
             // Re-lock the real cursor and start streaming relative motion.
             let lock_ok = unsafe {
                 aether_edge_capture_lock_pointer(
@@ -976,7 +1136,30 @@ mod capture {
                 cap_state.last_y = cy as i32;
                 drop(cap_state);
 
-                Some(CaptureEvent::Enter { x: cx as i32, y: cy as i32, host_w: 0, host_h: 0 })
+                // Wire semantics (see the client's enter_at): x = how far
+                // along the crossed edge, 0..=10000; y = the host edge that
+                // was crossed, 0=Right 1=Left 2=Top 3=Bottom (the C edge
+                // ids are 0=top 1=bottom 2=left 3=right). host_w/h = size
+                // of the crossed monitor, for motion scaling.
+                let mut frac = 0.5f64;
+                unsafe { aether_edge_capture_enter_fraction(ec, &mut frac) };
+                let wire_edge = match edge {
+                    0 => 2,
+                    1 => 3,
+                    2 => 1,
+                    _ => 0,
+                };
+                let (mon_w, mon_h) = layout
+                    .monitors
+                    .get(target_idx)
+                    .map(|m| (m.width as i32, m.height as i32))
+                    .unwrap_or((0, 0));
+                Some(CaptureEvent::Enter {
+                    x: (frac * 10_000.0).round() as i32,
+                    y: wire_edge,
+                    host_w: mon_w,
+                    host_h: mon_h,
+                })
             }
         } else {
             unsafe { aether_edge_capture_unlock_pointer(ec) };
@@ -1017,9 +1200,17 @@ mod capture {
         let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
 
         // Only forward button events if captured.
-        let cap_state = cb_ctx.state.lock().unwrap();
+        let mut cap_state = cb_ctx.state.lock().unwrap();
         if !cap_state.entered {
             return; // Not captured — ignore button events.
+        }
+
+        if button == BTN_LEFT && cap_state.swallow_clicks > 0 {
+            if cap_state.swallow_until.is_some_and(|t| std::time::Instant::now() < t) {
+                cap_state.swallow_clicks -= 1;
+                return; // our own activation click, not the user's
+            }
+            cap_state.swallow_clicks = 0;
         }
 
         let platform_button = evdev_button_to_platform(button);
@@ -1027,12 +1218,29 @@ mod capture {
         let _ = cb_ctx.tx.send(CaptureEvent::Button { button: platform_button, state });
     }
 
+    extern "C" fn axis_capture_trampoline(dx: f64, dy: f64, user_data: *mut c_void) {
+        // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+        let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+
+        let mut cap_state = cb_ctx.state.lock().unwrap();
+        if !cap_state.entered {
+            return;
+        }
+        let (rx, ry) = cap_state.scroll_remainder;
+        let (tx, ty) = (rx + dx, ry + dy);
+        let (sx, sy) = (tx.trunc(), ty.trunc());
+        cap_state.scroll_remainder = (tx - sx, ty - sy);
+        if sx != 0.0 || sy != 0.0 {
+            let _ = cb_ctx.tx.send(CaptureEvent::Scroll { dx: sx as i32, dy: sy as i32 });
+        }
+    }
+
     extern "C" fn key_capture_trampoline(evdev_key: u32, pressed: bool, user_data: *mut c_void) {
         // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
         let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
 
         // Only forward key events if captured.
-        let cap_state = cb_ctx.state.lock().unwrap();
+        let mut cap_state = cb_ctx.state.lock().unwrap();
         if !cap_state.entered {
             return; // Not captured — ignore key events.
         }
@@ -1040,10 +1248,25 @@ mod capture {
         // The C layer hands us a raw Linux evdev KEY_* code straight from the
         // compositor -- convert to the canonical HID usage ID here (once,
         // centrally) rather than pushing evdev numbers onto the wire.
-        if let Some(hid_usage) = aetherflow_platform::keycodes::evdev_to_hid(evdev_key) {
-            let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-            let _ = cb_ctx.tx.send(CaptureEvent::Key { hid_usage, state });
+        match aetherflow_platform::keycodes::evdev_to_hid(evdev_key) {
+            Some(hid_usage) => {
+                let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+                let _ = cb_ctx.tx.send(CaptureEvent::Key { hid_usage, state });
+            }
+            None if pressed && cap_state.unmapped_keys_logged.insert(evdev_key) => {
+                warn!(
+                    evdev_key,
+                    "key has no HID mapping in aetherflow_platform::keycodes; not forwarded"
+                );
+            }
+            None => {}
         }
+    }
+
+    extern "C" fn modifiers_capture_trampoline(num_lock: bool, caps_lock: bool, user_data: *mut c_void) {
+        // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+        let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+        let _ = cb_ctx.tx.send(CaptureEvent::Modifiers { num_lock, caps_lock });
     }
 
     // ========================================================================
@@ -1096,7 +1319,13 @@ mod capture {
         // in aetherflow-platform for why this exists (bare "true outer
         // edge" is ambiguous: a single monitor already has 4 of them).
         edge: Edge,
+        // Pending "peer returned control" request (along_bp), or
+        // NO_RELEASE. Handled on the dispatch thread, which owns the
+        // Wayland objects.
+        release_request: Arc<AtomicI32>,
     }
+
+    const NO_RELEASE: i32 = i32::MIN;
 
     impl Default for WaylandCapture {
         fn default() -> Self {
@@ -1105,6 +1334,7 @@ mod capture {
                 thread: Mutex::new(None),
                 rx: Mutex::new(None),
                 edge: Edge::default(),
+                release_request: Arc::new(AtomicI32::new(NO_RELEASE)),
             }
         }
     }
@@ -1130,6 +1360,7 @@ mod capture {
             let running = self.running.clone();
             running.store(true, Ordering::SeqCst);
             let running_for_thread = running.clone();
+            let release_request = self.release_request.clone();
             let edge = self.edge;
 
             // NOTE: virtual desktop layout can't be built yet -- it needs a
@@ -1156,6 +1387,10 @@ mod capture {
                 // Build the real virtual desktop layout now that we have a
                 // live ctx -- logged once at startup so multi-monitor
                 // detection is verifiable from the logs, not just trusted.
+                if unsafe { !aether_wayland_has_virtual_pointer(ctx) } {
+                    init_primer_device();
+                }
+
                 let layout = VirtualDesktopLayout::build(ctx);
                 for m in &layout.monitors {
                     info!(
@@ -1222,11 +1457,23 @@ mod capture {
                 // right surface's pointer.
                 let mut any_ok = false;
 
+                // With several monitors the strip must sit on the outermost
+                // one in this direction, or it lands on an interior edge.
+                let output_id = layout
+                    .monitors
+                    .get(layout.monitor_at_edge(configured_edge_id as i32))
+                    .map(|m| {
+                        info!(monitor = %m.name, "pinning edge strip to outermost monitor");
+                        m.id
+                    })
+                    .unwrap_or(0);
+
                 let ok = unsafe {
                     aether_edge_capture_start(
                         ec,
                         ctx,
                         configured_edge_id,
+                        output_id,
                         edge_capture_trampoline,
                         cb_ctx_ptr,
                     )
@@ -1257,7 +1504,9 @@ mod capture {
                 for &ec in &ecs {
                     unsafe {
                         aether_edge_capture_watch_button(ec, button_capture_trampoline, cb_ctx_ptr);
+                        aether_edge_capture_watch_axis(ec, axis_capture_trampoline, cb_ctx_ptr);
                         aether_edge_capture_watch_key(ec, ctx, key_capture_trampoline, cb_ctx_ptr);
+                        aether_edge_capture_watch_modifiers(ec, ctx, modifiers_capture_trampoline, cb_ctx_ptr);
                     }
                 }
 
@@ -1266,7 +1515,19 @@ mod capture {
 
                 // Dispatch loop.
                 while running.load(Ordering::SeqCst) {
-                    let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 200) };
+                    let along_bp = release_request.swap(NO_RELEASE, Ordering::SeqCst);
+                    if along_bp != NO_RELEASE {
+                        // The peer pushed back over its entry edge: unlock
+                        // the pointer and put it back on our capture edge.
+                        let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
+                        unsafe {
+                            aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
+                        }
+                        cb_ctx.state.lock().unwrap().entered = false;
+                        info!(along_bp, "released pointer back to the local desktop");
+                    }
+                    // Short timeout so a release request is picked up promptly.
+                    let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 25) };
                     if ret < 0 {
                         break;
                     }
@@ -1323,6 +1584,11 @@ mod capture {
                 Some(rx) => Box::pin(UnboundedReceiverStream::new(rx)),
                 None => Box::pin(stream::empty()),
             }
+        }
+
+        async fn release(&self, along_bp: i32) -> Result<()> {
+            self.release_request.store(along_bp.clamp(0, 10_000), Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -1493,7 +1759,7 @@ impl WaylandClipboard {
             }
             let cb = unsafe { aether_clipboard_create(ctx) };
             if cb.is_null() {
-                warn!("WaylandClipboard thread: failed to create clipboard (missing zwlr_data_control_manager_v1?)");
+                warn!("WaylandClipboard thread: failed to create clipboard (compositor advertises neither ext_data_control_manager_v1 nor zwlr_data_control_manager_v1?)");
                 unsafe { aether_wayland_disconnect(ctx) };
                 return;
             }
@@ -1690,5 +1956,53 @@ impl Clipboard for WaylandClipboard {
         } else {
             Err(anyhow!("clipboard write failed (data-control manager unavailable?)"))
         }
+    }
+}
+
+#[cfg(test)]
+mod entry_track_tests {
+    use super::{platform_flattens, EntryTrack};
+
+    #[test]
+    fn only_mac_or_unknown_hosts_get_flattened_motion() {
+        assert!(platform_flattens("macos"));
+        assert!(platform_flattens("")); // older peer, keep the old behaviour
+        assert!(!platform_flattens("linux"));
+        assert!(!platform_flattens("windows"));
+    }
+
+    fn track(host_edge: i32, x: f64, y: f64) -> EntryTrack {
+        EntryTrack { host_edge, x, y, x_extent: 1920.0, y_extent: 1080.0 }
+    }
+
+    #[test]
+    fn host_right_edge_returns_when_pushed_off_our_left() {
+        let mut t = track(0, 8.0, 540.0);
+        assert_eq!(t.apply(100.0, 0.0), None);
+        assert_eq!(t.apply(-100.0, 0.0), None); // back at x=8
+        assert_eq!(t.apply(-9.0, 0.0), Some(5000)); // past x=0, halfway down
+    }
+
+    #[test]
+    fn other_edges_do_not_trigger_a_return() {
+        let mut t = track(0, 8.0, 540.0);
+        assert_eq!(t.apply(0.0, 5000.0), None); // clamped at the bottom
+        assert_eq!(t.apply(0.0, -9000.0), None); // clamped at the top
+        assert_eq!(t.apply(5000.0, 0.0), None); // clamped at the far right
+    }
+
+    #[test]
+    fn host_left_edge_returns_off_our_right() {
+        let mut t = track(1, 1912.0, 0.0);
+        assert_eq!(t.apply(-50.0, 0.0), None);
+        assert_eq!(t.apply(200.0, 0.0), Some(0));
+    }
+
+    #[test]
+    fn host_top_and_bottom_edges() {
+        let mut bottom_of_us = track(2, 960.0, 1072.0);
+        assert_eq!(bottom_of_us.apply(0.0, 20.0), Some(5000));
+        let mut top_of_us = track(3, 480.0, 8.0);
+        assert_eq!(top_of_us.apply(0.0, -20.0), Some(2500));
     }
 }

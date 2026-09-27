@@ -4,7 +4,7 @@
 //! user passes. It is not inferred from the desktop.
 
 use aetherflow_install::{
-    decide, desktop_name, detect, install_hyprland, install_kde_client, role_name, Decision,
+    decide, desktop_name, detect, install_hyprland, install_kde, role_name, Decision,
     DesktopEnv, InstallLayout, RoleChoice,
 };
 use anyhow::{bail, Result};
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
             let layout = layout_for(&args.prefix)?;
             match driver {
                 "hyprland" => install_hyprland(&args.from, &layout, role)?,
-                "kde-uinput" => install_kde_client(&args.from, &layout, role)?,
+                "kde-uinput" => install_kde(&args.from, &layout, role)?,
                 other => bail!("no installer for driver {other}"),
             }
             println!("Installed the {driver} driver.");

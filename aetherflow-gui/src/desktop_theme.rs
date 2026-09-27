@@ -5,47 +5,114 @@
 //! (not Omarchy, or not applied yet), leave egui on the system light/dark
 //! preference.
 
-use eframe::egui::{self, Color32, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 struct Cached {
     mtime: Option<SystemTime>,
+    at: Instant,
     visuals: egui::Visuals,
     theme: egui::Theme,
 }
 
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+static ACCENTS: Mutex<Option<Accents>> = Mutex::new(None);
+static STYLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Semantic colours the widgets do not carry themselves.
+#[derive(Clone, Copy)]
+pub struct Accents {
+    pub accent: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub bad: Color32,
+    pub muted: Color32,
+}
+
+pub fn accents(visuals: &egui::Visuals) -> Accents {
+    ACCENTS.lock().unwrap().unwrap_or(Accents {
+        accent: visuals.selection.stroke.color,
+        ok: Color32::from_rgb(80, 180, 90),
+        warn: visuals.warn_fg_color,
+        bad: visuals.error_fg_color,
+        muted: visuals.weak_text_color(),
+    })
+}
+
+/// Readable text colour for a filled background.
+pub fn on(bg: Color32) -> Color32 {
+    if luminance(bg) > 380 {
+        Color32::from_rgb(20, 20, 24)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
 
 fn colors_path() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".local/state/omarchy/current/theme/colors.toml")
+    home().join(".local/state/omarchy/current/theme/colors.toml")
+}
+
+fn kde_path() -> PathBuf {
+    home().join(".config/kdeglobals")
+}
+
+/// The file whose mtime says the desktop theme changed.
+fn source_path() -> Option<PathBuf> {
+    [colors_path(), kde_path()].into_iter().find(|p| p.is_file())
 }
 
 pub fn apply(ctx: &egui::Context) {
-    let path = colors_path();
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if !STYLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        ctx.all_styles_mut(style);
+    }
+    let mtime = source_path()
+        .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     let mut cache = CACHE.lock().unwrap();
-    let fresh = match cache.as_ref() {
-        Some(cached) if cached.mtime == mtime && mtime.is_some() => None,
-        _ => load_machine(),
+    let stale = match cache.as_ref() {
+        None => true,
+        Some(c) if mtime.is_some() => c.mtime != mtime,
+        // No watchable file (macOS): poll sparingly.
+        Some(c) => c.at.elapsed() > Duration::from_secs(3),
     };
-    if let Some((visuals, theme)) = fresh {
-        ctx.set_theme(theme);
-        ctx.set_visuals_of(theme, visuals.clone());
-        *cache = Some(Cached {
-            mtime,
-            visuals,
-            theme,
-        });
-    } else if cache.is_none() {
-        ctx.set_theme(egui::ThemePreference::System);
+    if stale {
+        match load_machine() {
+            Some((visuals, theme)) => {
+                ctx.set_theme(theme);
+                ctx.set_visuals_of(theme, visuals.clone());
+                *cache = Some(Cached {
+                    mtime,
+                    at: Instant::now(),
+                    visuals,
+                    theme,
+                });
+            }
+            None => ctx.set_theme(egui::ThemePreference::System),
+        }
     } else if let Some(cached) = cache.as_ref() {
         // Keep our palette if egui's system follower would swap in stock visuals.
         ctx.set_theme(cached.theme);
         ctx.set_visuals_of(cached.theme, cached.visuals.clone());
     }
+}
+
+/// Spacing and type scale shared by every theme.
+fn style(style: &mut egui::Style) {
+    use egui::{FontId, TextStyle};
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.interact_size.y = 28.0;
+    style.spacing.text_edit_width = 330.0;
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(22.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
 }
 
 fn load_machine() -> Option<(egui::Visuals, egui::Theme)> {
@@ -57,11 +124,55 @@ fn load_machine() -> Option<(egui::Visuals, egui::Theme)> {
         return load_macos();
     }
     #[cfg(not(target_os = "macos"))]
-    None
+    load_kde()
 }
 
 fn load(path: &std::path::Path) -> Option<(egui::Visuals, egui::Theme)> {
-    let text = std::fs::read_to_string(path).ok()?;
+    load_text(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Plasma colour scheme (`kdeglobals`), translated to the Omarchy key names.
+#[cfg(not(target_os = "macos"))]
+fn load_kde() -> Option<(egui::Visuals, egui::Theme)> {
+    let text = std::fs::read_to_string(kde_path()).ok()?;
+    let mut ini = std::collections::HashMap::<(String, String), String>::new();
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.to_string();
+        } else if let Some((k, v)) = line.split_once('=') {
+            ini.insert((section.clone(), k.trim().to_string()), v.trim().to_string());
+        }
+    }
+    let hex = |sec: &str, key: &str| -> Option<String> {
+        let v = ini.get(&(sec.to_string(), key.to_string()))?;
+        let mut n = v.split(',').map(|p| p.trim().parse::<u8>());
+        let (r, g, b) = (n.next()?.ok()?, n.next()?.ok()?, n.next()?.ok()?);
+        Some(format!("#{r:02x}{g:02x}{b:02x}"))
+    };
+    let mut out = String::new();
+    let mut put = |key: &str, value: Option<String>| {
+        if let Some(v) = value {
+            out.push_str(&format!("{key} = \"{v}\"\n"));
+        }
+    };
+    let selection = hex("Colors:Selection", "BackgroundNormal");
+    put("background", hex("Colors:Window", "BackgroundNormal"));
+    put("foreground", hex("Colors:Window", "ForegroundNormal"));
+    put("darker_background", hex("Colors:View", "BackgroundNormal"));
+    put("lighter_background", hex("Colors:Button", "BackgroundNormal"));
+    put("muted", hex("Colors:Window", "ForegroundInactive"));
+    put("dark_foreground", hex("Colors:Window", "ForegroundInactive"));
+    put("accent", hex("General", "AccentColor").or_else(|| selection.clone()));
+    put("selection", selection);
+    put("red", hex("Colors:Window", "ForegroundNegative"));
+    put("yellow", hex("Colors:Window", "ForegroundNeutral"));
+    put("green", hex("Colors:Window", "ForegroundPositive"));
+    load_text(&out)
+}
+
+fn load_text(text: &str) -> Option<(egui::Visuals, egui::Theme)> {
     let mut map = std::collections::HashMap::<String, String>::new();
     for line in text.lines() {
         let line = line.trim();
@@ -92,11 +203,19 @@ fn load(path: &std::path::Path) -> Option<(egui::Visuals, egui::Theme)> {
         .unwrap_or(fg);
     let red = color(map.get("red")).unwrap_or(Color32::from_rgb(180, 40, 40));
     let yellow = color(map.get("yellow")).unwrap_or(red);
+    let green = color(map.get("green")).unwrap_or(Color32::from_rgb(80, 180, 90));
     let dark = match map.get("mode").map(|s| s.as_str()) {
         Some("light") => false,
         Some("dark") => true,
-        _ => luminance(bg) < 140,
+        _ => luminance(bg) < 380,
     };
+    *ACCENTS.lock().unwrap() = Some(Accents {
+        accent,
+        ok: green,
+        warn: yellow,
+        bad: red,
+        muted: weak,
+    });
 
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -114,13 +233,16 @@ fn load(path: &std::path::Path) -> Option<(egui::Visuals, egui::Theme)> {
     visuals.error_fg_color = red;
     visuals.warn_fg_color = yellow;
     visuals.window_stroke = Stroke::new(1.0_f32, muted);
-    visuals.selection.bg_fill = selection;
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.selection.bg_fill = mix(bg, accent, 0.45);
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+    let _ = selection;
 
     let text = Stroke::new(1.0_f32, fg);
     let weak_stroke = Stroke::new(1.0_f32, weak);
     let muted_stroke = Stroke::new(1.0_f32, muted);
-    let on_accent = Stroke::new(1.0_f32, contrast(accent, fg, darker));
+    let on_accent = Stroke::new(1.0_f32, on(accent));
+    let radius = CornerRadius::same(6);
 
     visuals.widgets.noninteractive.fg_stroke = weak_stroke;
     visuals.widgets.noninteractive.bg_stroke = muted_stroke;
@@ -128,22 +250,32 @@ fn load(path: &std::path::Path) -> Option<(egui::Visuals, egui::Theme)> {
 
     visuals.widgets.inactive.fg_stroke = text;
     visuals.widgets.inactive.bg_fill = lighter;
-    visuals.widgets.inactive.weak_bg_fill = bg;
+    visuals.widgets.inactive.weak_bg_fill = lighter;
     visuals.widgets.inactive.bg_stroke = muted_stroke;
 
     visuals.widgets.hovered.fg_stroke = text;
     visuals.widgets.hovered.bg_fill = mix(lighter, accent, 0.35);
-    visuals.widgets.hovered.weak_bg_fill = lighter;
+    visuals.widgets.hovered.weak_bg_fill = mix(lighter, accent, 0.25);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
 
     visuals.widgets.active.fg_stroke = on_accent;
     visuals.widgets.active.bg_fill = accent;
-    visuals.widgets.active.weak_bg_fill = selection;
+    visuals.widgets.active.weak_bg_fill = accent;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
 
     visuals.widgets.open.fg_stroke = text;
     visuals.widgets.open.bg_fill = lighter;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, accent);
+
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.corner_radius = radius;
+    }
 
     let theme = if dark {
         egui::Theme::Dark
@@ -177,14 +309,6 @@ fn color(value: Option<&String>) -> Option<Color32> {
 
 fn luminance(c: Color32) -> u16 {
     u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b())
-}
-
-fn contrast(bg: Color32, light: Color32, dark: Color32) -> Color32 {
-    if luminance(bg) > 380 {
-        dark
-    } else {
-        light
-    }
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {

@@ -11,3 +11,7 @@ tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
+
+[dev-dependencies]
+tokio = { workspace = true }
+anyhow = { workspace = true }

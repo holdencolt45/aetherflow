@@ -19,6 +19,12 @@ struct AetherWaylandCtx {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct zwlr_data_control_manager_v1 *data_control_mgr;
+    // ext_data_control_manager_v1: the standardized successor KWin actually
+    // implements (it never implemented the zwlr_ one above). Kept as a
+    // separate field/opaque pointer rather than unifying with
+    // data_control_mgr -- see clipboard.c's AETHER_DC_EXT half for why
+    // this needs its own compiled variant, not just a cast.
+    void *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
 
@@ -26,7 +32,10 @@ struct AetherWaylandCtx {
      * registry roundtrips in aether_wayland_connect() and kept in a fixed
      * array -- AETHER_MAX_MONITORS is a generous real-world ceiling, not a
      * protocol limit. */
-    struct AetherOutputEntry *outputs;
+    /* Array of pointers, not entries: each entry is the user_data of its
+     * wl_output/xdg_output listeners, so it must never move when the
+     * array grows or an output is removed. */
+    struct AetherOutputEntry **outputs;
     int output_count;
     int output_capacity;
 };
@@ -45,6 +54,7 @@ bool aether_wayland_has_virtual_keyboard(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_layer_shell(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_pointer_constraints(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_data_control(const AetherWaylandCtx* ctx);
+bool aether_wayland_has_ext_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx* ctx);
 
@@ -94,6 +104,12 @@ void aether_keyboard_set_numlock(AetherVirtualKeyboard* kb, bool on);
 bool aether_keyboard_set_layout(AetherVirtualKeyboard* kb,
     const char* layout, const char* variant);
 
+// Force this keyboard's Num Lock / Caps Lock state, overriding whatever it
+// picked up from key() presses forwarded so far this session. Called once
+// when a session hands control to this machine, with the real host
+// keyboard's current state -- see the doc comment in virtual_keyboard.c.
+void aether_keyboard_set_locked_modifiers(AetherVirtualKeyboard* kb, bool num_lock, bool caps_lock);
+
 // Keymap (to be implemented)
 bool aether_keyboard_upload_keymap(AetherVirtualKeyboard* kb, const uint8_t* data, uint32_t size);
 
@@ -112,7 +128,12 @@ enum aether_edge {
 // Leave, since it identifies which strip fired, not a runtime direction.
 typedef void (*aether_edge_capture_callback)(bool entered, int edge, void *user_data);
 typedef void (*aether_button_callback)(uint32_t button, bool pressed, void *user_data);
+typedef void (*aether_axis_callback)(double dx, double dy, void *user_data);
 typedef void (*aether_key_callback)(uint32_t key, bool pressed, void *user_data);
+// `num_lock`/`caps_lock` are the real keyboard's current locked state,
+// decoded from the standard "evdev" XKB rules' Mod2/Lock bits -- see
+// handle_keyboard_modifiers() in edge_capture.c.
+typedef void (*aether_modifiers_callback)(bool num_lock, bool caps_lock, void *user_data);
 
 struct edge_capture;
 struct edge_capture *aether_edge_capture_create(void);
@@ -127,8 +148,26 @@ struct zwp_pointer_constraints_v1 *aether_edge_capture_get_pointer_constraints(c
 // listening for real pointer enter/leave events. `callback` is invoked
 // synchronously from within aether_wayland_dispatch() whenever the
 // pointer crosses in or out of the 1px-wide strip along that edge.
+//
+// `output_id` is the wl_output global name (AetherMonitorInfo.id) of the
+// monitor the strip must sit on, or 0 to let the compositor choose. With
+// several monitors this matters: the strip only touches the desktop's outer
+// edge if it is pinned to the outermost monitor in that direction.
 bool aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
-    enum aether_edge edge, aether_edge_capture_callback callback, void *user_data);
+    enum aether_edge edge, uint32_t output_id,
+    aether_edge_capture_callback callback, void *user_data);
+
+// Looks up the wl_output for a global name (NULL if unknown or id == 0).
+struct wl_output *aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id);
+
+// Fraction (0..1) along the strip's long axis where the pointer last
+// entered it. Returns false if unknown.
+bool aether_edge_capture_enter_fraction(const struct edge_capture *ec, double *out);
+
+// Ends the pointer lock and puts the cursor back on the strip at
+// `along_frac` (0..1) along its long axis, for handing control back from
+// the peer.
+void aether_edge_capture_release_at(struct edge_capture *ec, AetherWaylandCtx *ctx, double along_frac);
 
 // Real mouse-button and keyboard capture while the pointer has entered the
 // capture surface. Buttons come from the same wl_pointer already bound in
@@ -148,6 +187,8 @@ bool aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
 // on-demand layer-surface keyboard_interactivity already set there).
 void aether_edge_capture_watch_button(struct edge_capture *ec,
     aether_button_callback callback, void *user_data);
+void aether_edge_capture_watch_axis(struct edge_capture *ec,
+    aether_axis_callback callback, void *user_data);
 void aether_edge_capture_watch_key(struct edge_capture *ec, AetherWaylandCtx *ctx,
     aether_key_callback callback, void *user_data);
 
@@ -165,6 +206,7 @@ bool aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx 
     aether_relative_motion_callback motion_cb, void *user_data);
 void aether_edge_capture_unlock_pointer(struct edge_capture *ec);
 bool aether_edge_capture_is_locked(const struct edge_capture *ec);
+bool aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec);
 
 // Pump the Wayland event queue once (blocking until at least one event
 // batch is processed). Callers should run this in a dedicated thread/loop.
@@ -176,7 +218,9 @@ int aether_wayland_dispatch(AetherWaylandCtx *ctx);
 // in a loop that needs to observe an external stop flag.
 int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms);
 
-// Clipboard (zwlr_data_control_manager_v1)
+// Clipboard (ext_data_control_manager_v1, or zwlr_data_control_manager_v1
+// on compositors that only implement the older wlr protocol -- picked at
+// runtime in clipboard_dispatch.c)
 typedef void (*aether_clipboard_callback)(const char *mime, void *user_data);
 
 struct aether_clipboard;

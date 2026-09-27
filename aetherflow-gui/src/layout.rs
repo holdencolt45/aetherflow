@@ -20,35 +20,73 @@ struct Monitor {
 }
 
 struct Cache {
-    at: Instant,
+    at: Option<Instant>,
     monitors: Vec<Monitor>,
+    refreshing: bool,
 }
 
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    at: None,
+    monitors: Vec::new(),
+    refreshing: false,
+});
 
-fn monitors() -> Vec<Monitor> {
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+
+/// The last detected layout. Detection shells out (`hyprctl`,
+/// `kscreen-doctor`, `swift` on a Mac -- the last takes seconds), so it
+/// runs on a background thread and repaints when done instead of stalling
+/// the UI thread every refresh.
+fn monitors(ctx: &egui::Context) -> Vec<Monitor> {
     let mut cache = CACHE.lock().unwrap();
-    if let Some(hit) = cache.as_ref() {
-        if hit.at.elapsed() < Duration::from_secs(2) && !hit.monitors.is_empty() {
-            return hit.monitors.clone();
-        }
-    }
-    let found = hyprctl_monitors()
-        .or_else(macos_monitors)
-        .unwrap_or_else(|| {
-            vec![Monitor {
-                name: "This screen".into(),
-                x: 0,
-                y: 0,
-                w: 1920,
-                h: 1080,
-            }]
+    let stale = cache.at.is_none_or(|at| at.elapsed() >= REFRESH_EVERY);
+    if stale && !cache.refreshing {
+        cache.refreshing = true;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let found = detect_monitors();
+            {
+                let mut cache = CACHE.lock().unwrap();
+                cache.monitors = found;
+                cache.at = Some(Instant::now());
+                cache.refreshing = false;
+            }
+            ctx.request_repaint();
         });
-    *cache = Some(Cache {
-        at: Instant::now(),
-        monitors: found.clone(),
-    });
-    found
+    }
+    if cache.monitors.is_empty() {
+        vec![placeholder_monitor()]
+    } else {
+        cache.monitors.clone()
+    }
+}
+
+fn detect_monitors() -> Vec<Monitor> {
+    hyprctl_monitors()
+        .or_else(kscreen_monitors)
+        .or_else(macos_monitors)
+        .unwrap_or_else(|| vec![placeholder_monitor()])
+}
+
+fn placeholder_monitor() -> Monitor {
+    Monitor {
+        name: "This screen".into(),
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    }
+}
+
+/// Mode sizes are physical pixels while positions are logical, so a
+/// scaled monitor has to be shrunk by its scale to line up with the
+/// positions of its neighbours.
+fn logical(px: i64, scale: f64) -> i32 {
+    if scale > 0.0 {
+        (px as f64 / scale).round() as i32
+    } else {
+        px as i32
+    }
 }
 
 fn hyprctl_monitors() -> Option<Vec<Monitor>> {
@@ -62,13 +100,48 @@ fn hyprctl_monitors() -> Option<Vec<Monitor>> {
         .iter()
         .filter(|m| m.get("disabled").and_then(|d| d.as_bool()) != Some(true))
         .filter_map(|m| {
+            let scale = m.get("scale").and_then(|s| s.as_f64()).unwrap_or(1.0);
             Some(Monitor {
                 name: m.get("name")?.as_str()?.to_string(),
                 x: m.get("x")?.as_i64()? as i32,
                 y: m.get("y")?.as_i64()? as i32,
-                w: m.get("width")?.as_i64()? as i32,
-                h: m.get("height")?.as_i64()? as i32,
+                w: logical(m.get("width")?.as_i64()?, scale),
+                h: logical(m.get("height")?.as_i64()?, scale),
             })
+        })
+        .filter(|m| m.w > 0 && m.h > 0)
+        .collect();
+    if monitors.is_empty() {
+        None
+    } else {
+        Some(monitors)
+    }
+}
+
+fn kscreen_monitors() -> Option<Vec<Monitor>> {
+    let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let outputs = value.get("outputs")?.as_array()?;
+    let monitors: Vec<Monitor> = outputs
+        .iter()
+        .filter(|o| o.get("connected").and_then(|c| c.as_bool()) == Some(true))
+        .filter(|o| o.get("enabled").and_then(|e| e.as_bool()) == Some(true))
+        .filter_map(|o| {
+            let name = o.get("name")?.as_str()?.to_string();
+            let pos = o.get("pos")?;
+            let x = pos.get("x")?.as_i64()? as i32;
+            let y = pos.get("y")?.as_i64()? as i32;
+            let current_mode_id = o.get("currentModeId")?.as_str()?;
+            let modes = o.get("modes")?.as_array()?;
+            let mode = modes.iter().find(|m| m.get("id").and_then(|i| i.as_str()) == Some(current_mode_id))?;
+            let size = mode.get("size")?;
+            let scale = o.get("scale").and_then(|s| s.as_f64()).unwrap_or(1.0);
+            let w = logical(size.get("width")?.as_i64()?, scale);
+            let h = logical(size.get("height")?.as_i64()?, scale);
+            Some(Monitor { name, x, y, w, h })
         })
         .filter(|m| m.w > 0 && m.h > 0)
         .collect();
@@ -126,23 +199,32 @@ for i in 0..<Int(count) {
 /// `edge` is `left`, `right`, `top`, or `bottom`. `drag` is the peer's
 /// canvas position while the pointer is down.
 pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
-    ui.label("Drag the other computer to the side it sits on.");
-    let monitors = monitors();
+    ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+    let monitors = monitors(ui.ctx());
     let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
     let painter = ui.painter_at(canvas);
-    painter.rect_filled(canvas, 4.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(canvas, 6.0, ui.visuals().extreme_bg_color);
 
     let (min_x, min_y, max_x, max_y) = bounds(&monitors);
     let local_w = (max_x - min_x).max(1) as f32;
     let local_h = (max_y - min_y).max(1) as f32;
+    // `peer` is a fixed on-screen icon size (its 56..90px clamp only makes
+    // sense as screen pixels) -- give it its own reserved strip along
+    // whichever edge it actually parks on, then fit+center the real
+    // monitors in what's left, rather than shrinking a shared "local vs.
+    // peer" budget that has no idea which side the peer lands on.
     let peer = peer_size(local_w, local_h);
     let margin = 28.0;
-    let scale = ((canvas.width() - margin * 2.0) / (local_w + peer.x * 2.0))
-        .min((canvas.height() - margin * 2.0) / (local_h + peer.y * 2.0))
+    let gap = 10.0;
+    let content = canvas.shrink(margin);
+    let (local_area, peer_area) = split_for_edge(content, peer, edge, gap);
+
+    let scale = (local_area.width() / local_w)
+        .min(local_area.height() / local_h)
         .max(0.01);
     let origin = Pos2::new(
-        canvas.center().x - local_w * scale * 0.5,
-        canvas.center().y - local_h * scale * 0.5,
+        local_area.center().x - local_w * scale * 0.5,
+        local_area.center().y - local_h * scale * 0.5,
     );
 
     let local_rects: Vec<Rect> = monitors
@@ -158,7 +240,7 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     let mut peer_rect = if let Some(pos) = *drag {
         Rect::from_min_size(pos, peer)
     } else {
-        parked(local_union, peer, edge)
+        Rect::from_center_size(peer_area.center(), peer)
     };
 
     let pointer = response.interact_pointer_pos();
@@ -178,7 +260,8 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     if response.drag_stopped() && drag.is_some() {
         *edge = nearest_edge(local_union, peer_rect.center()).to_string();
         *drag = None;
-        peer_rect = parked(local_union, peer, edge);
+        let (_, settled_area) = split_for_edge(content, peer, edge, gap);
+        peer_rect = Rect::from_center_size(settled_area.center(), peer);
     }
 
     for (monitor, rect) in monitors.iter().zip(local_rects.iter()) {
@@ -213,10 +296,7 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
         contrast_text(ui.visuals().selection.bg_fill, ui.visuals().text_color()),
     );
 
-    ui.label(format!(
-        "Other computer sits on the {} of this machine.",
-        edge_word(edge)
-    ));
+    ui.label(format!("Other computer sits on the {} of this machine.", edge_word(edge)));
 }
 
 fn bounds(monitors: &[Monitor]) -> (i32, i32, i32, i32) {
@@ -243,16 +323,53 @@ fn peer_size(local_w: f32, local_h: f32) -> Vec2 {
     Vec2::new(w, h)
 }
 
-fn parked(local: Rect, peer: Vec2, edge: &str) -> Rect {
-    let gap = 10.0;
-    let center = local.center();
-    let min = match edge {
-        "left" => Pos2::new(local.min.x - gap - peer.x, center.y - peer.y * 0.5),
-        "top" => Pos2::new(center.x - peer.x * 0.5, local.min.y - gap - peer.y),
-        "bottom" => Pos2::new(center.x - peer.x * 0.5, local.max.y + gap),
-        _ => Pos2::new(local.max.x + gap, center.y - peer.y * 0.5),
-    };
-    Rect::from_min_size(min, peer)
+/// Splits `content` into (local monitors' area, peer icon's reserved strip)
+/// along whichever edge the peer sits on, so the two never have to share a
+/// single fudge-factor budget: the peer's strip is exactly `peer`'s size
+/// (plus `gap`) on the relevant axis, full-`content`-sized on the other,
+/// and the local area gets everything left over.
+fn split_for_edge(content: Rect, peer: Vec2, edge: &str, gap: f32) -> (Rect, Rect) {
+    match edge {
+        "left" => {
+            let peer_area = Rect::from_min_size(content.min, Vec2::new(peer.x, content.height()));
+            let local_area = Rect::from_min_size(
+                Pos2::new(content.min.x + peer.x + gap, content.min.y),
+                Vec2::new((content.width() - peer.x - gap).max(1.0), content.height()),
+            );
+            (local_area, peer_area)
+        }
+        "top" => {
+            let peer_area = Rect::from_min_size(content.min, Vec2::new(content.width(), peer.y));
+            let local_area = Rect::from_min_size(
+                Pos2::new(content.min.x, content.min.y + peer.y + gap),
+                Vec2::new(content.width(), (content.height() - peer.y - gap).max(1.0)),
+            );
+            (local_area, peer_area)
+        }
+        "bottom" => {
+            let local_area = Rect::from_min_size(
+                content.min,
+                Vec2::new(content.width(), (content.height() - peer.y - gap).max(1.0)),
+            );
+            let peer_area = Rect::from_min_size(
+                Pos2::new(content.min.x, content.max.y - peer.y),
+                Vec2::new(content.width(), peer.y),
+            );
+            (local_area, peer_area)
+        }
+        _ => {
+            // right (default)
+            let local_area = Rect::from_min_size(
+                content.min,
+                Vec2::new((content.width() - peer.x - gap).max(1.0), content.height()),
+            );
+            let peer_area = Rect::from_min_size(
+                Pos2::new(content.max.x - peer.x, content.min.y),
+                Vec2::new(peer.x, content.height()),
+            );
+            (local_area, peer_area)
+        }
+    }
 }
 
 fn nearest_edge(local: Rect, peer_center: Pos2) -> &'static str {
@@ -311,5 +428,34 @@ fn contrast_text(bg: Color32, fallback: Color32) -> Color32 {
         Color32::from_rgb(20, 20, 24)
     } else {
         fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detection_does_not_block_the_caller() {
+        let ctx = egui::Context::default();
+        // Nothing detected yet: the first call must hand back the
+        // placeholder at once rather than wait for hyprctl/kscreen-doctor.
+        let first = monitors(&ctx);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "This screen");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while CACHE.lock().unwrap().at.is_none() {
+            assert!(Instant::now() < deadline, "background detection never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!monitors(&ctx).is_empty());
+    }
+
+    #[test]
+    fn scaled_modes_become_logical_sizes() {
+        assert_eq!(logical(2880, 1.5), 1920);
+        assert_eq!(logical(3440, 1.0), 3440);
+        assert_eq!(logical(1920, 0.0), 1920);
     }
 }

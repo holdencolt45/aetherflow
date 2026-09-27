@@ -1,12 +1,17 @@
-//! Linux client injection via `/dev/uinput`.
+//! Compositor-independent Linux input injection via `/dev/uinput`.
 //!
-//! Used when the compositor does not offer `zwlr_virtual_pointer_v1` and
-//! `zwp_virtual_keyboard_v1`. KWin is that case. The kernel sees a keyboard
-//! and a relative mouse. This is not a capture driver. A KDE machine cannot
-//! be the computer with the keyboard.
+//! Used when the local Wayland compositor does not expose
+//! `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` (KWin on KDE
+//! Plasma is the main case). The kernel then treats AetherFlow as two
+//! ordinary input devices -- a keyboard and a relative mouse -- so this
+//! works under any compositor, X11 or a TTY.
 //!
-//! `enter_at` stays the trait default. A relative device cannot warp the
-//! pointer to the entry edge. Do not add a return tracker here.
+//! Needs write access to `/dev/uinput`. On systemd desktops that is
+//! normally granted to the seat's active user by a udev ACL; otherwise
+//! add the user to the `input` group or install a udev rule.
+//!
+//! Limitation: the virtual mouse is relative-only, so `enter_at` is the
+//! trait's default no-op and the pointer is not warped to the entry edge.
 
 #[cfg(target_os = "linux")]
 pub use imp::UinputInjector;
@@ -23,16 +28,23 @@ mod imp {
     use std::sync::Mutex;
     use tracing::info;
 
-    /// evdev codes 1..=248 cover the standard keyboard keys, including the keypad.
+    /// evdev codes 1..=248 cover every standard keyboard key.
     const MAX_KEY: u16 = 248;
     /// One wheel notch in the kernel's hi-res scroll units.
     const HI_RES_PER_NOTCH: i32 = 120;
+    /// Wire scroll is in pixels; Wayland compositors report one wheel
+    /// notch as 15.
+    const PIXELS_PER_NOTCH: i32 = 15;
+    const HI_RES_PER_PIXEL: i32 = HI_RES_PER_NOTCH / PIXELS_PER_NOTCH;
 
     struct State {
         keyboard: VirtualDevice,
         mouse: VirtualDevice,
         held_keys: HashSet<u16>,
         held_buttons: HashSet<u16>,
+        /// Hi-res scroll not yet emitted as a whole legacy REL_WHEEL /
+        /// REL_HWHEEL notch (x, y).
+        wheel_remainder: (i32, i32),
     }
 
     pub struct UinputInjector {
@@ -53,7 +65,7 @@ mod imp {
                 .context("failed to create virtual keyboard")?;
 
             let mut buttons = AttributeSet::<Key>::new();
-            // BTN_LEFT..BTN_TASK (0x110..=0x117).
+            // BTN_LEFT..BTN_TASK (0x110..=0x117): left, right, middle, side, extra, ...
             for code in 0x110..=0x117u16 {
                 buttons.insert(Key::new(code));
             }
@@ -82,6 +94,7 @@ mod imp {
                     mouse,
                     held_keys: HashSet::new(),
                     held_buttons: HashSet::new(),
+                    wheel_remainder: (0, 0),
                 }),
             })
         }
@@ -114,10 +127,8 @@ mod imp {
                 return Ok(());
             }
             let mut s = self.state.lock().unwrap();
-            s.mouse.emit(&[
-                rel(RelativeAxisType::REL_X, dx),
-                rel(RelativeAxisType::REL_Y, dy),
-            ])?;
+            s.mouse
+                .emit(&[rel(RelativeAxisType::REL_X, dx), rel(RelativeAxisType::REL_Y, dy)])?;
             Ok(())
         }
 
@@ -134,27 +145,38 @@ mod imp {
             Ok(())
         }
 
-        /// Positive `dy` is down. evdev's vertical wheel is the other way.
+        /// Wire scroll values are pixels; positive `dy` scrolls down and
+        /// positive `dx` scrolls right (evdev's vertical wheel is inverted).
+        /// Hi-res units go out as they arrive; the legacy notch axes only
+        /// once a whole notch has accumulated, so smooth scrolling isn't
+        /// turned into one full notch per event.
         async fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
             let mut events = Vec::with_capacity(4);
             if dy != 0 {
-                events.push(rel(RelativeAxisType::REL_WHEEL, -dy));
-                events.push(rel(
-                    RelativeAxisType::REL_WHEEL_HI_RES,
-                    -dy * HI_RES_PER_NOTCH,
-                ));
+                let hi = -dy * HI_RES_PER_PIXEL;
+                events.push(rel(RelativeAxisType::REL_WHEEL_HI_RES, hi));
+                s.wheel_remainder.1 += hi;
+                let notches = s.wheel_remainder.1 / HI_RES_PER_NOTCH;
+                if notches != 0 {
+                    events.push(rel(RelativeAxisType::REL_WHEEL, notches));
+                    s.wheel_remainder.1 -= notches * HI_RES_PER_NOTCH;
+                }
             }
             if dx != 0 {
-                events.push(rel(RelativeAxisType::REL_HWHEEL, dx));
-                events.push(rel(
-                    RelativeAxisType::REL_HWHEEL_HI_RES,
-                    dx * HI_RES_PER_NOTCH,
-                ));
+                let hi = dx * HI_RES_PER_PIXEL;
+                events.push(rel(RelativeAxisType::REL_HWHEEL_HI_RES, hi));
+                s.wheel_remainder.0 += hi;
+                let notches = s.wheel_remainder.0 / HI_RES_PER_NOTCH;
+                if notches != 0 {
+                    events.push(rel(RelativeAxisType::REL_HWHEEL, notches));
+                    s.wheel_remainder.0 -= notches * HI_RES_PER_NOTCH;
+                }
             }
             if events.is_empty() {
                 return Ok(());
             }
-            self.state.lock().unwrap().mouse.emit(&events)?;
+            s.mouse.emit(&events)?;
             Ok(())
         }
 

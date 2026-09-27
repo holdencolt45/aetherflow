@@ -30,7 +30,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+#[cfg(target_os = "macos")]
+use tracing::info;
+use tracing::warn;
 
 // ============================================================================
 // INJECTION MODULE — unchanged from original
@@ -1451,8 +1453,7 @@ impl MacOSCapture {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = edge;
-            Self {}
+            Self { edge }
         }
     }
 }

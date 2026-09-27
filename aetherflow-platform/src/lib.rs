@@ -70,6 +70,12 @@ pub enum CaptureEvent {
     /// right — the Wayland axis direction. A Mac capture driver flips
     /// its vertical sign before emitting this.
     Scroll { dx: i32, dy: i32 },
+    /// The host's real Num Lock / Caps Lock state, whenever it's known
+    /// (typically once, right as capture begins) -- lets the controlled
+    /// machine's injector match it instead of starting from a fresh
+    /// virtual keyboard's default unlocked state. See
+    /// `InputInject::set_locked_modifiers`.
+    Modifiers { num_lock: bool, caps_lock: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,11 +109,33 @@ pub trait InputInject: Send + Sync {
     async fn enter_at(&self, _along_bp: i32, _host_edge: i32, _host_w: i32, _host_h: i32) -> Result<()> {
         Ok(())
     }
+    /// Requests to hand control back to the host, one per time the pointer
+    /// is pushed back over the edge it entered on. Each value is how far
+    /// along that edge it left (0..=10000). Injectors that cannot tell
+    /// return `None`. Called once per session.
+    fn take_return_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<i32>> {
+        None
+    }
+    /// Tells the injector which OS the controlling host runs (`"macos"`,
+    /// `"linux"`, `"windows"`, or empty if the peer did not say), learned
+    /// from the handshake. Lets a driver adapt to the source's pointer
+    /// feel. Default is a no-op.
+    fn set_host_platform(&self, _platform: &str) {}
     /// Upload the host keyboard layout. Empty, and injectors with no
     /// keymap, are a no-op. Returns false when the layout cannot be compiled.
     fn set_keyboard_layout(&self, _layout: &str) -> bool {
         false
     }
+    /// Forces this machine's Num Lock / Caps Lock state to match the real
+    /// host keyboard's current state. Called once per session, when
+    /// control first hands over to this machine -- without it, a fresh
+    /// virtual keyboard's lock-modifier state depends on how many toggle
+    /// keypresses happened to be forwarded during the session, not on the
+    /// host's actual state, so the numpad can silently send navigation
+    /// keys instead of digits. Default is a no-op for injectors that don't
+    /// track their own separate modifier state (e.g. `/dev/uinput`, where
+    /// the kernel already keeps every device's LEDs in sync).
+    fn set_locked_modifiers(&self, _num_lock: bool, _caps_lock: bool) {}
 }
 
 /// Captures local input at the screen edges (used when this machine is the
@@ -117,6 +145,12 @@ pub trait InputCapture: Send + Sync {
     async fn start(&self) -> Result<()>;
     async fn stop(&self) -> Result<()>;
     fn event_stream(&self) -> EventStream<CaptureEvent>;
+    /// The peer pushed its pointer back over the entry edge: stop
+    /// capturing and put the local pointer back at `along_bp` (0..=10000)
+    /// along the capture edge. Default is a no-op.
+    async fn release(&self, _along_bp: i32) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Reads/writes the local clipboard and reports change notifications.

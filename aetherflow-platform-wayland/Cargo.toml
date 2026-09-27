@@ -12,6 +12,9 @@ tokio-stream = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"
+
 [build-dependencies]
 cc = "1.0"
 

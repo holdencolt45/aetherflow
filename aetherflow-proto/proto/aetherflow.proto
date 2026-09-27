@@ -31,10 +31,12 @@ message Hello {
   uint32 width = 3;
   uint32 height = 4;
   uint32 stream_id = 5;
+  // OS of the sender: "macos", "linux", "windows". Empty from older peers.
+  string platform = 6;
   // XKB layout of the keyboard on the host, e.g. "us" or "gb" or "us:dvorak".
   // Empty means the host could not read it. The client then uses a saved
   // fallback, or "us". Older peers omit this field; that is the same as empty.
-  string keyboard_layout = 6;
+  string keyboard_layout = 7;
 }
 
 message Ping { uint64 ts = 1; }
@@ -49,13 +51,21 @@ message Enter {
   int32 host_w = 3;
   int32 host_h = 4;
 }
-message Leave {}
+// Host -> client: the host's pointer left the capture edge (informational).
+// Client -> host: hand control back; `along_bp` is how far along the edge
+// the pointer left, 0..=10000, so the host can place its pointer there.
+message Leave { int32 along_bp = 1; }
 
 message MouseMove { int32 dx = 1; int32 dy = 2; }
 message MouseButton { uint32 button = 1; bool down = 2; }
 message Scroll { int32 dx = 1; int32 dy = 2; }
 
 message Key { uint32 hid_usage = 1; bool down = 2; }
+// Host -> client: the host's real Num Lock (bit 0) / Caps Lock (bit 1)
+// state, sent once as control hands over to the client. Lets the client's
+// injector match the host's actual lock-key state instead of guessing it
+// from toggle keys forwarded so far this session (a fresh virtual
+// keyboard otherwise starts both unlocked, regardless of the host).
 message ModifierState { uint32 mask = 1; }
 
 message ClipboardOffer { bytes hash = 1; repeated string mimes = 2; }

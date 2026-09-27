@@ -54,6 +54,8 @@ pub struct SessionConfig {
     pub role: MachineRole,
     pub edge: Edge,
     pub clipboard: bool,
+    /// Compensate Mac pointer acceleration when a Mac is the host.
+    pub flatten_mac_accel: bool,
     pub sync_dir: Option<PathBuf>,
     /// When true, the injecting side locks NumLock so a number pad on
     /// the other computer types digits. Install default is true.
@@ -135,7 +137,7 @@ async fn run_configured(
 ) -> Result<()> {
     let dir = data_dir()?;
     let cert_mgr = CertManager::new(dir);
-    let session_role = build_session_role(cfg.role, cfg.edge, cfg.numpad)?;
+    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad)?;
     let clip = build_clipboard(cfg.clipboard)?;
     let (external, _sync_task) = match &cfg.sync_dir {
         Some(dir) => {
@@ -155,8 +157,7 @@ async fn run_configured(
                 addr: cfg.listen_addr.clone(),
             });
             let acceptor = TlsAcceptor::from(Arc::new(cert_mgr.build_server_config()?));
-            let (keyboard_layout, layout_fallback) =
-                crate::layout::hello_layouts(cfg.role == MachineRole::Host);
+            let keyboard_layout = crate::layout::hello_layout(cfg.role == MachineRole::Host).await;
             let server = AetherServer::new(
                 addr,
                 acceptor,
@@ -165,7 +166,7 @@ async fn run_configured(
                 clip,
                 external,
                 keyboard_layout,
-                layout_fallback,
+                crate::layout::layout_for_client,
             );
             server.run_until(cancel).await
         }
@@ -204,16 +205,18 @@ async fn run_configured(
                 let envelope = msg?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
                     tracing::info!(
-                        "Peer identified as '{}' (protocol v{})",
+                        "Peer identified as '{}' (protocol v{}, platform '{}')",
                         hello.screen_name,
-                        hello.protocol_version
+                        hello.protocol_version,
+                        hello.platform
                     );
+                    session_role.note_peer_platform(&hello.platform);
                     reported_layout = hello.keyboard_layout;
                 }
             }
             let layout = crate::layout::layout_for_client(&reported_layout);
             session_role.apply_host_layout(&layout);
-            let (our_layout, _) = crate::layout::hello_layouts(cfg.role == MachineRole::Host);
+            let our_layout = crate::layout::hello_layout(cfg.role == MachineRole::Host).await;
             peer_conn
                 .stream
                 .send(Envelope {
@@ -223,6 +226,7 @@ async fn run_configured(
                         width: 0,
                         height: 0,
                         stream_id: 0,
+                        platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
                     })),
                 })
@@ -238,20 +242,49 @@ async fn run_configured(
 }
 
 #[cfg(target_os = "linux")]
-fn build_session_role(role: MachineRole, edge: Edge, numpad: bool) -> Result<SessionRole> {
+pub fn build_session_role(
+    role: MachineRole,
+    edge: Edge,
+    flatten_mac_accel: bool,
+    numpad: bool,
+) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
 
     match role {
-        MachineRole::Host => Ok(SessionRole::Host {
-            capture: Arc::new(WaylandCapture::with_edge(edge)),
-        }),
+        MachineRole::Host => {
+            // Probe compositor capabilities the same way the Client branch
+            // below already does. Hyprland/wlroots compositors expose
+            // layer-shell + pointer-constraints, which is what real edge
+            // capture + pointer lock needs; KWin (KDE Plasma) does not, so
+            // fall back to the freedesktop InputCapture portal instead
+            // (see aetherflow-platform-portal).
+            let can_use_wayland_capture = WaylandInjector::connect()
+                .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
+                .unwrap_or(false);
+            if can_use_wayland_capture {
+                Ok(SessionRole::Host {
+                    capture: Arc::new(WaylandCapture::with_edge(edge)),
+                })
+            } else {
+                tracing::warn!(
+                    "compositor lacks layer-shell/pointer-constraints protocols; \
+                     capturing via the freedesktop InputCapture portal"
+                );
+                Ok(SessionRole::Host {
+                    capture: Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge)),
+                })
+            }
+        }
         MachineRole::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;
-            // Hyprland has both protocols. Keep that path, including the
-            // number-pad lock. uinput is only for a compositor that has
-            // neither. It does not lock NumLock and does not warp.
-            if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
+            // Hyprland has both protocols. Keep that path, including Mac
+            // pointer-acceleration flattening and the number-pad lock.
+            // uinput is only for a compositor that has neither -- it does
+            // not lock NumLock and does not warp.
+            let force_uinput = std::env::var("AETHERFLOW_FORCE_UINPUT").is_ok();
+            if !force_uinput && injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
+                injector.set_flatten_mac_accel(flatten_mac_accel);
                 injector.set_numpad(numpad);
                 Ok(SessionRole::Client {
                     injector: Arc::new(injector),
@@ -260,9 +293,8 @@ fn build_session_role(role: MachineRole, edge: Edge, numpad: bool) -> Result<Ses
                 tracing::warn!(
                     "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
                 );
-                let uinput = aetherflow_platform_uinput::UinputInjector::new().context(
-                    "no compositor input protocols, and /dev/uinput is unavailable",
-                )?;
+                let uinput = aetherflow_platform_uinput::UinputInjector::new()
+                    .context("no compositor input protocols, and /dev/uinput is unavailable")?;
                 Ok(SessionRole::Client {
                     injector: Arc::new(uinput),
                 })
@@ -272,7 +304,12 @@ fn build_session_role(role: MachineRole, edge: Edge, numpad: bool) -> Result<Ses
 }
 
 #[cfg(target_os = "macos")]
-fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<SessionRole> {
+pub fn build_session_role(
+    role: MachineRole,
+    edge: Edge,
+    _flatten_mac_accel: bool,
+    _numpad: bool,
+) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
     match role {
@@ -286,7 +323,12 @@ fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<Se
 }
 
 #[cfg(target_os = "windows")]
-fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<SessionRole> {
+pub fn build_session_role(
+    role: MachineRole,
+    edge: Edge,
+    _flatten_mac_accel: bool,
+    _numpad: bool,
+) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
     match role {
@@ -300,7 +342,12 @@ fn build_session_role(role: MachineRole, edge: Edge, _numpad: bool) -> Result<Se
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_session_role(_role: MachineRole, _edge: Edge, _numpad: bool) -> Result<SessionRole> {
+pub fn build_session_role(
+    _role: MachineRole,
+    _edge: Edge,
+    _flatten_mac_accel: bool,
+    _numpad: bool,
+) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }
 

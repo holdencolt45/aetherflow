@@ -15,6 +15,7 @@
 #include "protocol-ls-client.h"
 #include "protocol-pc-client.h"
 #include "protocol-dc-client.h"
+#include "protocol-edc-client.h"
 #include "protocol-rp-client.h"
 #include "protocol-xo-client.h"
 
@@ -52,14 +53,15 @@ output_entry_new(AetherWaylandCtx *ctx)
     if (ctx->output_count >= ctx->output_capacity) {
         int new_cap = ctx->output_capacity ? ctx->output_capacity * 2
                                             : AETHER_OUTPUT_INITIAL_CAPACITY;
-        struct AetherOutputEntry *grown =
+        struct AetherOutputEntry **grown =
             realloc(ctx->outputs, (size_t)new_cap * sizeof(*grown));
         if (!grown) return NULL;
         ctx->outputs = grown;
         ctx->output_capacity = new_cap;
     }
-    struct AetherOutputEntry *entry = &ctx->outputs[ctx->output_count++];
-    memset(entry, 0, sizeof(*entry));
+    struct AetherOutputEntry *entry = calloc(1, sizeof(*entry));
+    if (!entry) return NULL;
+    ctx->outputs[ctx->output_count++] = entry;
     return entry;
 }
 
@@ -143,6 +145,21 @@ static void
 handle_xdg_output_description(void *data, struct zxdg_output_v1 *xo, const char *description)
 { (void)data; (void)xo; (void)description; }
 
+static const struct zxdg_output_v1_listener xdg_output_listener;
+
+/* Request logical geometry for one output, once. No-op until the xdg
+ * output manager is bound (connect()'s second pass catches those). */
+static void
+attach_xdg_output(struct AetherWaylandCtx *ctx, struct AetherOutputEntry *entry)
+{
+    if (!ctx->xdg_output_mgr || entry->xdg_output) return;
+    entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(
+        ctx->xdg_output_mgr, entry->output);
+    if (entry->xdg_output) {
+        zxdg_output_v1_add_listener(entry->xdg_output, &xdg_output_listener, entry);
+    }
+}
+
 static const struct zxdg_output_v1_listener xdg_output_listener = {
     .logical_position = handle_xdg_output_logical_position,
     .logical_size = handle_xdg_output_logical_size,
@@ -178,6 +195,9 @@ static void registry_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, "zwlr_data_control_manager_v1") == 0 && version >= 1) {
         ctx->data_control_mgr = wl_registry_bind(registry, name,
             &zwlr_data_control_manager_v1_interface, 1);
+    } else if (strcmp(interface, "ext_data_control_manager_v1") == 0 && version >= 1) {
+        ctx->ext_data_control_mgr = wl_registry_bind(registry, name,
+            &ext_data_control_manager_v1_interface, 1);
     } else if (strcmp(interface, "zwp_relative_pointer_manager_v1") == 0 && version >= 1) {
         ctx->relative_pointer_mgr = wl_registry_bind(registry, name,
             &zwp_relative_pointer_manager_v1_interface, 1);
@@ -197,6 +217,10 @@ static void registry_global(void *data, struct wl_registry *registry,
             entry->global_name = name;
             entry->output = output;
             wl_output_add_listener(output, &output_listener, entry);
+            /* A monitor plugged in after connect() needs its logical
+             * geometry too; aether_wayland_connect()'s second pass only
+             * covers outputs that existed at startup. */
+            attach_xdg_output(ctx, entry);
         }
     }
 }
@@ -212,16 +236,18 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
     if (!ctx || !ctx->outputs)
         return;
     for (int i = 0; i < ctx->output_count; i++) {
-        struct AetherOutputEntry *entry = &ctx->outputs[i];
+        struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->global_name != name)
             continue;
         if (entry->xdg_output)
             zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output)
             wl_output_destroy(entry->output);
+        free(entry);
         int remain = ctx->output_count - i - 1;
         if (remain > 0) {
-            memmove(entry, entry + 1, (size_t)remain * sizeof(*entry));
+            memmove(&ctx->outputs[i], &ctx->outputs[i + 1],
+                (size_t)remain * sizeof(ctx->outputs[0]));
         }
         ctx->output_count--;
         return;
@@ -258,13 +284,7 @@ AetherWaylandCtx* aether_wayland_connect(void)
      * in the registry stream, including after some wl_outputs. */
     if (ctx->xdg_output_mgr) {
         for (int i = 0; i < ctx->output_count; i++) {
-            struct AetherOutputEntry *entry = &ctx->outputs[i];
-            entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(
-                ctx->xdg_output_mgr, entry->output);
-            if (entry->xdg_output) {
-                zxdg_output_v1_add_listener(entry->xdg_output,
-                    &xdg_output_listener, entry);
-            }
+            attach_xdg_output(ctx, ctx->outputs[i]);
         }
         /* Second roundtrip: receive logical_position/logical_size/name/done
          * for every xdg_output we just requested. */
@@ -278,9 +298,10 @@ void aether_wayland_disconnect(AetherWaylandCtx *ctx)
 {
     if (!ctx) return;
     for (int i = 0; i < ctx->output_count; i++) {
-        struct AetherOutputEntry *entry = &ctx->outputs[i];
+        struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->xdg_output) zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output) wl_output_destroy(entry->output);
+        free(entry);
     }
     free(ctx->outputs);
     if (ctx->display) wl_display_flush(ctx->display);
@@ -311,7 +332,12 @@ bool aether_wayland_has_pointer_constraints(const AetherWaylandCtx *ctx)
 
 bool aether_wayland_has_data_control(const AetherWaylandCtx *ctx)
 {
-    return ctx && ctx->data_control_mgr != NULL;
+    return ctx && (ctx->data_control_mgr != NULL || ctx->ext_data_control_mgr != NULL);
+}
+
+bool aether_wayland_has_ext_data_control(const AetherWaylandCtx *ctx)
+{
+    return ctx && ctx->ext_data_control_mgr != NULL;
 }
 
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx *ctx)
@@ -332,7 +358,7 @@ int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,
 
     int written = 0;
     for (int i = 0; i < ctx->output_count && written < max_monitors; i++) {
-        const struct AetherOutputEntry *entry = &ctx->outputs[i];
+        const struct AetherOutputEntry *entry = ctx->outputs[i];
         struct AetherMonitorInfo *info = &out[written];
 
         info->id = entry->global_name;
@@ -393,4 +419,14 @@ int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms)
 
     if (wl_display_read_events(ctx->display) < 0) return -1;
     return wl_display_dispatch_pending(ctx->display);
+}
+
+struct wl_output *
+aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id)
+{
+    if (!ctx || id == 0) return NULL;
+    for (int i = 0; i < ctx->output_count; i++) {
+        if (ctx->outputs[i]->global_name == id) return ctx->outputs[i]->output;
+    }
+    return NULL;
 }

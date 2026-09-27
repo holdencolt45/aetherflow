@@ -78,6 +78,10 @@ struct edge_capture {
     bool lock_active; /* true only after the compositor's 'locked' event fires */
     aether_relative_motion_callback motion_cb;
     void *motion_user_data;
+    /* ctx passed to the lock_pointer() call that set motion_cb, kept around
+     * so handle_unlocked() can immediately re-request the lock (see its
+     * doc comment) without needing a round-trip back into Rust. */
+    AetherWaylandCtx *lock_ctx;
 
     /* Callback fired on enter/leave */
     aether_edge_capture_callback callback;
@@ -89,12 +93,28 @@ struct edge_capture {
      * of guessing. */
     int edge;
 
+    /* Monitor this strip is pinned to (NULL = compositor's choice). */
+    struct wl_output *output;
+
+    /* Surface-local position of the last real pointer enter, and the
+     * strip's configured size -- lets the caller work out how far along
+     * the edge the crossing happened. */
+    double enter_sx, enter_sy;
+    uint32_t surf_w, surf_h;
+
     /* Button/key capture callbacks (registered via watch_button/watch_key) */
     aether_button_callback button_callback;
     void *button_user_data;
+    aether_axis_callback axis_callback;
+    void *axis_user_data;
     struct wl_keyboard *keyboard;
     aether_key_callback key_callback;
     void *key_user_data;
+    aether_modifiers_callback modifiers_callback;
+    void *modifiers_user_data;
+    /* KWin only activates the pointer lock while this surface holds
+     * keyboard focus -- see aether_edge_capture_has_keyboard_focus(). */
+    bool kbd_focus;
 
     /* User data cookie */
     void *user_data;
@@ -173,7 +193,7 @@ aether_edge_capture_attach_layer(struct edge_capture *ec,
      * ZWLR_LAYER_SHELL_V1_LAYER_TOP is the enum value for the top layer. */
     ec->layer_surface =
         zwlr_layer_shell_v1_get_layer_surface(ec->layer_shell, surface,
-            NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "aetherflow-edge");
+            ec->output, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "aetherflow-edge");
     if (!ec->layer_surface) return false;
 
     /* Attach the layer surface listener */
@@ -225,6 +245,11 @@ handle_layer_surface_configure(void *data,
 
     /* Required: acknowledge the configure event */
     zwlr_layer_surface_v1_ack_configure(surface, serial);
+
+    if (ec) {
+        ec->surf_w = width;
+        ec->surf_h = height;
+    }
 
     if (!ec || !ec->shm || !ec->surface) return;
     if (width == 0) width = 1;
@@ -356,6 +381,8 @@ handle_pointer_enter(void *data, struct wl_pointer *pointer,
         return;
     }
 
+    ec->enter_sx = wl_fixed_to_double(sx);
+    ec->enter_sy = wl_fixed_to_double(sy);
     ec->pointer_entered = true;
     if (ec->callback) ec->callback(true, ec->edge, ec->callback_user_data);
 }
@@ -404,7 +431,19 @@ static void handle_pointer_button(void *data, struct wl_pointer *pointer,
 
 static void handle_pointer_axis(void *data, struct wl_pointer *pointer,
     uint32_t time, uint32_t axis, wl_fixed_t value)
-{ (void)data; (void)pointer; (void)time; (void)axis; (void)value; }
+{
+    (void)pointer; (void)time;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->axis_callback) return;
+    /* Same scoping as handle_pointer_button: only arrives while the cursor
+     * is on our strip. Value is in surface pixels, positive = down/right. */
+    double v = wl_fixed_to_double(value);
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        ec->axis_callback(0.0, v, ec->axis_user_data);
+    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        ec->axis_callback(v, 0.0, ec->axis_user_data);
+    }
+}
 
 static void handle_pointer_frame(void *data, struct wl_pointer *pointer)
 { (void)data; (void)pointer; }
@@ -420,12 +459,14 @@ static const struct wl_pointer_listener pointer_listener = {
 
 bool
 aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
-    enum aether_edge edge, aether_edge_capture_callback callback, void *user_data)
+    enum aether_edge edge, uint32_t output_id,
+    aether_edge_capture_callback callback, void *user_data)
 {
     if (!ec || !ctx) return false;
     if (!ctx->compositor || !ctx->layer_shell || !ctx->seat) return false;
 
     ec->edge = (int)edge;
+    ec->output = aether_wayland_output_by_id(ctx, output_id);
     ec->layer_shell = ctx->layer_shell;
     ec->shm = ctx->shm;
 
@@ -438,25 +479,39 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
         return false;
     }
 
+    /* Thickness of the strip, perpendicular to the edge it's anchored to.
+     * A 1px strip (the original value) loses the race against real cursor
+     * motion on compositors that don't confirm zwp_locked_pointer_v1
+     * quickly: live-captured KWin logs showed the physical pointer exiting
+     * the 1px hit-test region and firing a genuine wl_pointer.leave on
+     * *every* crossing attempt, with the compositor's 'locked' event
+     * still unconfirmed (lock_active=false) each time -- the freeze
+     * request always lost the race before it could take effect. This
+     * doesn't change where the edge visually is (exclusive_zone is -1,
+     * so it never reserves screen space or shifts other windows) -- it
+     * just gives the lock enough real screen room to land before
+     * ordinary hand motion could carry the cursor past it. */
+    const uint32_t STRIP_THICKNESS = 8;
+
     uint32_t anchor;
     uint32_t width = 0, height = 0;
     switch (edge) {
     case AETHER_EDGE_TOP:    anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-                              height = 1; break;
+                              height = STRIP_THICKNESS; break;
     case AETHER_EDGE_BOTTOM: anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-                              height = 1; break;
+                              height = STRIP_THICKNESS; break;
     case AETHER_EDGE_LEFT:   anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
-                              width = 1; break;
+                              width = STRIP_THICKNESS; break;
     case AETHER_EDGE_RIGHT:  anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
-                              width = 1; break;
+                              width = STRIP_THICKNESS; break;
     default: return false;
     }
 
@@ -468,7 +523,16 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
      * and zwp_pointer_constraints_v1.lock_pointer silently never fires its
      * 'locked' event even though the request itself succeeds. We don't
      * actually need keyboard events here -- just enough focus to make
-     * pointer locking activate. */
+     * pointer locking activate.
+     *
+     * EXCLUSIVE was tried here as an experiment to see if KWin needed
+     * stronger focus than on-demand eligibility to confirm the lock
+     * promptly -- it didn't help (KWin still needed a pointer click, see
+     * prime_pointer_activation() in the Rust capture code; switching to
+     * EXCLUSIVE only while capturing was also tried and didn't help),
+     * and EXCLUSIVE has a real downside ON_DEMAND doesn't: it can steal
+     * keyboard focus just from hovering near the edge, without ever
+     * intending to cross. Back to ON_DEMAND. */
     zwlr_layer_surface_v1_set_keyboard_interactivity(ec->layer_surface,
         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
     wl_surface_commit(ec->surface);
@@ -493,6 +557,15 @@ aether_edge_capture_watch_button(struct edge_capture *ec,
     ec->button_user_data = user_data;
 }
 
+void
+aether_edge_capture_watch_axis(struct edge_capture *ec,
+    aether_axis_callback callback, void *user_data)
+{
+    if (!ec) return;
+    ec->axis_callback = callback;
+    ec->axis_user_data = user_data;
+}
+
 static void
 handle_keyboard_keymap(void *data, struct wl_keyboard *kb,
     uint32_t format, int32_t fd, uint32_t size)
@@ -511,12 +584,20 @@ handle_keyboard_keymap(void *data, struct wl_keyboard *kb,
 static void
 handle_keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
     struct wl_surface *surface, struct wl_array *keys)
-{ (void)data; (void)kb; (void)serial; (void)surface; (void)keys; }
+{
+    (void)kb; (void)serial; (void)keys;
+    struct edge_capture *ec = data;
+    if (ec && surface == ec->surface) ec->kbd_focus = true;
+}
 
 static void
 handle_keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
     struct wl_surface *surface)
-{ (void)data; (void)kb; (void)serial; (void)surface; }
+{
+    (void)kb; (void)serial;
+    struct edge_capture *ec = data;
+    if (ec && surface == ec->surface) ec->kbd_focus = false;
+}
 
 static void
 handle_keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -538,8 +619,18 @@ static void
 handle_keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
     uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group)
 {
-    (void)data; (void)kb; (void)serial;
-    (void)mods_depressed; (void)mods_latched; (void)mods_locked; (void)group;
+    (void)kb; (void)serial; (void)mods_depressed; (void)mods_latched; (void)group;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->modifiers_callback) return;
+    /* Standard "evdev" XKB rules (the default on every tested compositor,
+     * and what aether_keyboard_create()'s uploaded keymap also uses) fix
+     * Lock (Caps) at bit 1 and Mod2 (Num) at bit 4 -- decode here, once,
+     * so the wire format carries a named NumLock/CapsLock pair rather
+     * than a raw xkb mask the receiving side would have no way to
+     * interpret without assuming the same keymap. */
+    bool caps = (mods_locked & (1u << 1)) != 0;
+    bool num = (mods_locked & (1u << 4)) != 0;
+    ec->modifiers_callback(num, caps, ec->modifiers_user_data);
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -562,6 +653,20 @@ aether_edge_capture_watch_key(struct edge_capture *ec, AetherWaylandCtx *ctx,
     }
     ec->key_callback = callback;
     ec->key_user_data = user_data;
+}
+
+void
+aether_edge_capture_watch_modifiers(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    aether_modifiers_callback callback, void *user_data)
+{
+    if (!ec || !ctx || !ctx->seat) return;
+    if (!ec->keyboard) {
+        ec->keyboard = wl_seat_get_keyboard(ctx->seat);
+        if (!ec->keyboard) return;
+        wl_keyboard_add_listener(ec->keyboard, &keyboard_listener, ec);
+    }
+    ec->modifiers_callback = callback;
+    ec->modifiers_user_data = user_data;
 }
 
 /* ——————————————————————————————————————————————————————— */
@@ -587,12 +692,22 @@ static const struct zwp_relative_pointer_v1_listener relative_pointer_listener =
     .relative_motion = handle_relative_motion,
 };
 
+/* Re-request the lock against whatever ec->pointer/ec->surface/ec->lock_ctx
+ * are currently set to. Used both by aether_edge_capture_lock_pointer() (the
+ * first lock) and by handle_unlocked() below (recovering from a hiccup —
+ * see its doc comment). Assumes any previous locked_pointer/relative_pointer
+ * are already gone (destroyed, or never created). Defined after
+ * locked_pointer_listener (below) since it references it; declared here so
+ * handle_unlocked can call it. */
+static bool relock(struct edge_capture *ec);
+
 static void
 handle_locked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
 {
     (void)locked_pointer;
     struct edge_capture *ec = data;
-    if (ec) ec->lock_active = true;
+    if (!ec) return;
+    ec->lock_active = true;
 }
 
 static void
@@ -600,13 +715,73 @@ handle_unlocked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
 {
     (void)locked_pointer;
     struct edge_capture *ec = data;
-    if (ec) ec->lock_active = false;
+    if (!ec) return;
+    ec->lock_active = false;
+
+    /* The old locked_pointer/relative_pointer objects are defunct once the
+     * compositor unlocks them -- drop our references before re-creating. */
+    if (ec->relative_pointer) {
+        zwp_relative_pointer_v1_destroy(ec->relative_pointer);
+        ec->relative_pointer = NULL;
+    }
+    if (ec->locked_pointer) {
+        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+        ec->locked_pointer = NULL;
+    }
+
+    /* motion_cb is only non-NULL while we're supposed to be capturing --
+     * aether_edge_capture_unlock_pointer() (a real Leave) clears it before
+     * this event could fire for that case. So a non-NULL motion_cb here
+     * means the compositor dropped an ONESHOT lock we still need, and this
+     * re-locks immediately rather than leaving the real cursor loose on
+     * the host screen mid-capture. */
+    if (ec->motion_cb) {
+        relock(ec);
+    }
 }
 
 static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
     .locked = handle_locked,
     .unlocked = handle_unlocked,
 };
+
+static bool
+relock(struct edge_capture *ec)
+{
+    if (!ec || !ec->lock_ctx || !ec->pointer || !ec->surface) return false;
+    if (!ec->lock_ctx->pointer_constraints || !ec->lock_ctx->relative_pointer_mgr) return false;
+
+    /* zwp_pointer_constraints_v1.lifetime: ONESHOT, not PERSISTENT. KWin's
+     * PERSISTENT handling was observed to repeatedly unlock/re-lock on its
+     * own during ordinary sustained mouse motion -- 16 enter/leave cycles
+     * in 20 seconds in one live capture, each one visible as the injected
+     * pointer jumping back to its warp center -- which is what "rough"
+     * pointer motion during a session actually was. ONESHOT plus our own
+     * immediate relock() from handle_unlocked() above gets the same
+     * resilience (a transient hiccup doesn't end capture, fixing the
+     * earlier "snaps back to host desktop" bug) without the compositor's
+     * own retry loop fighting the pointer. */
+    ec->locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
+        ec->lock_ctx->pointer_constraints, ec->surface, ec->pointer, NULL,
+        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
+    if (!ec->locked_pointer) return false;
+
+    ec->relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(
+        ec->lock_ctx->relative_pointer_mgr, ec->pointer);
+    if (!ec->relative_pointer) {
+        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+        ec->locked_pointer = NULL;
+        return false;
+    }
+
+    zwp_relative_pointer_v1_add_listener(ec->relative_pointer,
+        &relative_pointer_listener, ec);
+    zwp_locked_pointer_v1_add_listener(ec->locked_pointer,
+        &locked_pointer_listener, ec);
+
+    wl_display_flush(ec->lock_ctx->display);
+    return true;
+}
 
 /**
  * aether_edge_capture_lock_pointer — lock the real cursor at its current
@@ -626,30 +801,15 @@ aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx *ctx,
     if (!ctx->pointer_constraints || !ctx->relative_pointer_mgr) return false;
     if (ec->locked_pointer) return true; /* already locked */
 
-    /* zwp_pointer_constraints_v1.lifetime: ONESHOT means the lock auto-releases
-     * once broken (e.g. focus change); we re-lock on every capture Enter so
-     * that's the right semantics here rather than PERSISTENT. */
-    ec->locked_pointer = zwp_pointer_constraints_v1_lock_pointer(
-        ctx->pointer_constraints, ec->surface, ec->pointer, NULL,
-        ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT);
-    if (!ec->locked_pointer) return false;
-
-    ec->relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(
-        ctx->relative_pointer_mgr, ec->pointer);
-    if (!ec->relative_pointer) {
-        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
-        ec->locked_pointer = NULL;
-        return false;
-    }
-
+    ec->lock_ctx = ctx;
     ec->motion_cb = motion_cb;
     ec->motion_user_data = user_data;
-    zwp_relative_pointer_v1_add_listener(ec->relative_pointer,
-        &relative_pointer_listener, ec);
-    zwp_locked_pointer_v1_add_listener(ec->locked_pointer,
-        &locked_pointer_listener, ec);
 
-    wl_display_flush(ctx->display);
+    if (!relock(ec)) {
+        ec->motion_cb = NULL;
+        ec->motion_user_data = NULL;
+        return false;
+    }
     return true;
 }
 
@@ -671,9 +831,50 @@ aether_edge_capture_unlock_pointer(struct edge_capture *ec)
 }
 
 bool
+aether_edge_capture_enter_fraction(const struct edge_capture *ec, double *out)
+{
+    if (!ec || !out) return false;
+    bool vertical = (ec->edge == AETHER_EDGE_LEFT || ec->edge == AETHER_EDGE_RIGHT);
+    double span = vertical ? (double)ec->surf_h : (double)ec->surf_w;
+    double pos = vertical ? ec->enter_sy : ec->enter_sx;
+    if (span <= 1.0) return false;
+    double f = pos / span;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    *out = f;
+    return true;
+}
+
+void
+aether_edge_capture_release_at(struct edge_capture *ec, AetherWaylandCtx *ctx, double along_frac)
+{
+    if (!ec) return;
+    if (ec->locked_pointer && ec->surface && ec->surf_w > 0 && ec->surf_h > 0) {
+        if (along_frac < 0.0) along_frac = 0.0;
+        if (along_frac > 1.0) along_frac = 1.0;
+        bool vertical = (ec->edge == AETHER_EDGE_LEFT || ec->edge == AETHER_EDGE_RIGHT);
+        double x = vertical ? ec->surf_w / 2.0 : along_frac * ec->surf_w;
+        double y = vertical ? along_frac * ec->surf_h : ec->surf_h / 2.0;
+        /* The hint is double-buffered: it takes effect when the lock is
+         * released, after this commit. */
+        zwp_locked_pointer_v1_set_cursor_position_hint(ec->locked_pointer,
+            wl_fixed_from_double(x), wl_fixed_from_double(y));
+        wl_surface_commit(ec->surface);
+    }
+    aether_edge_capture_unlock_pointer(ec);
+    if (ctx && ctx->display) wl_display_flush(ctx->display);
+}
+
+bool
 aether_edge_capture_is_locked(const struct edge_capture *ec)
 {
     return ec && ec->lock_active;
+}
+
+bool
+aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec)
+{
+    return ec && ec->kbd_focus;
 }
 
 /* ——————————————————————————————————————————————————————— */

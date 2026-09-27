@@ -17,12 +17,20 @@ pub struct GuiConfig {
     pub role: MachineRole,
     pub edge: String,
     pub clipboard: bool,
+    /// Compensate Mac pointer acceleration when a Mac is the host. Missing
+    /// from files written before this option existed, so default to on.
+    #[serde(default = "default_true")]
+    pub flatten_mac_accel: bool,
     /// Number pad. Missing file, and a file that omits the field, mean on.
     #[serde(default = "default_numpad")]
     pub numpad: bool,
     /// XKB layout used only when the host does not report one. Empty means us.
     #[serde(default)]
     pub keyboard_layout: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for GuiConfig {
@@ -37,6 +45,7 @@ impl Default for GuiConfig {
             role: MachineRole::Client,
             edge: "right".into(),
             clipboard: true,
+            flatten_mac_accel: true,
             numpad: true,
             keyboard_layout: String::new(),
         }
@@ -86,6 +95,26 @@ pub fn save(data_dir: &Path, cfg: &GuiConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_config_without_flatten_option_still_loads() {
+        let dir = std::env::temp_dir().join(format!("aetherflow-cfg-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = r#"
+screen_name = "x"
+mode = "Listen"
+listen_addr = "0.0.0.0:24801"
+connect_host = ""
+connect_port = 24801
+peer_name = ""
+role = "Client"
+edge = "right"
+clipboard = true
+"#;
+        std::fs::write(path(&dir), old).unwrap();
+        assert!(load(&dir).unwrap().flatten_mac_accel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trip_defaults() {

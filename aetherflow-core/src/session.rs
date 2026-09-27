@@ -46,6 +46,14 @@ pub enum SessionRole {
 }
 
 impl SessionRole {
+    /// Passes the peer's OS (from its `Hello`) to the injector, if this
+    /// machine is the one being controlled.
+    pub fn note_peer_platform(&self, platform: &str) {
+        if let SessionRole::Client { injector } = self {
+            injector.set_host_platform(platform);
+        }
+    }
+
     /// Upload the host layout on the client. Empty leaves the keymap that
     /// was already installed. The host ignores this.
     pub fn apply_host_layout(&self, layout: &str) -> bool {
@@ -62,6 +70,11 @@ impl SessionRole {
             SessionRole::Host { .. } => false,
         }
     }
+}
+
+/// OS name sent in `Hello.platform`: "linux", "macos" or "windows".
+pub fn local_platform() -> &'static str {
+    std::env::consts::OS
 }
 
 /// Bridges an external subsystem (e.g. `aetherflow-sync`'s file-sync
@@ -166,6 +179,22 @@ where
         SessionRole::Host { .. } => None,
     };
 
+    // Client role: tell the host when the pointer is pushed back over the
+    // edge it entered on, so the host can take control back.
+    let return_task = injector.as_ref().and_then(|inj| inj.take_return_events()).map(|mut rx| {
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            while let Some(along_bp) = rx.recv().await {
+                let envelope = Envelope {
+                    msg: Some(Msg::Leave(Leave { along_bp })),
+                };
+                if out_tx.send(envelope).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+
     // Pump the external engine's outbound envelopes (e.g. file-sync
     // manifests/chunks) into the same writer queue as everything else.
     let (external_in, external_pump_task) = if let Some(bridge) = external {
@@ -223,6 +252,12 @@ where
             _ => {
                 if let Some(injector) = &injector {
                     handle_input_envelope(envelope, injector).await;
+                } else if let (SessionRole::Host { capture }, Some(Msg::Leave(leave))) = (&role, &envelope.msg) {
+                    // The client pushed back over its entry edge.
+                    info!("client returned control (along_bp={})", leave.along_bp);
+                    if let Err(e) = capture.release(leave.along_bp).await {
+                        warn!("capture release failed: {e}");
+                    }
                 }
             }
         }
@@ -243,6 +278,9 @@ where
 
     drop(out_tx);
     if let Some(t) = capture_task {
+        t.abort();
+    }
+    if let Some(t) = return_task {
         t.abort();
     }
     if let Some(t) = clip_watch_task {
@@ -277,7 +315,7 @@ async fn run_host_capture_loop(
             CaptureEvent::Leave => {
                 debug!("capture: Leave, sending over network");
                 Envelope {
-                    msg: Some(Msg::Leave(Leave {})),
+                    msg: Some(Msg::Leave(Leave { along_bp: 0 })),
                 }
             }
             CaptureEvent::Motion { dx, dy } => {
@@ -315,6 +353,14 @@ async fn run_host_capture_loop(
                 debug!("capture: Scroll dx={dx} dy={dy}, sending over network");
                 Envelope {
                     msg: Some(Msg::Scroll(Scroll { dx, dy })),
+                }
+            }
+            CaptureEvent::Modifiers { num_lock, caps_lock } => {
+                debug!(num_lock, caps_lock, "capture: Modifiers, sending over network");
+                Envelope {
+                    msg: Some(Msg::Modifiers(ModifierState {
+                        mask: (num_lock as u32) | (caps_lock as u32) << 1,
+                    })),
                 }
             }
         };
@@ -364,10 +410,13 @@ async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInjec
                 debug!("key failed: {e}");
             }
         }
-        Some(Msg::Modifiers(ModifierState { .. })) => {
-            // Modifier mask is currently informational only -- the
-            // Wayland injector tracks held keys itself via key()
-            // press/release pairs and doesn't need an explicit mask.
+        Some(Msg::Modifiers(ModifierState { mask })) => {
+            // Bit 0 = Num Lock, bit 1 = Caps Lock (see `Envelope.Modifiers`
+            // in the .proto) -- the host's real lock-key state, sent once
+            // as control hands over, so this machine's virtual keyboard
+            // doesn't have to guess it from toggle keys forwarded so far
+            // this session (see `InputInject::set_locked_modifiers`).
+            injector.set_locked_modifiers(mask & 0x1 != 0, mask & 0x2 != 0);
         }
         Some(Msg::Leave(_)) => {
             // Control handed back to the peer: release anything we're

@@ -146,9 +146,8 @@ fn desktops_in_name(raw: &str) -> Vec<Desktop> {
     found
 }
 
-/// Pick the driver for this desktop. On Hyprland the role is recorded
-/// and does not change the driver. On KDE the role decides whether a
-/// client driver can be installed. KDE cannot be the host.
+/// Pick the driver for this desktop. The role is recorded and does not
+/// change the driver.
 pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
     match detected {
         Detected::One(Desktop::Hyprland) => Decision::Install {
@@ -156,16 +155,10 @@ pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
             driver: "hyprland",
             role,
         },
-        Detected::One(Desktop::KdePlasma) => match role {
-            RoleChoice::Client => Decision::Install {
-                desktop: Desktop::KdePlasma,
-                driver: "kde-uinput",
-                role,
-            },
-            RoleChoice::Host => Decision::Refuse {
-                detected,
-                reason: "KDE Plasma has no capture driver. It cannot be the computer with the keyboard. /dev/uinput injects only when this computer is the client. The Hyprland driver was not installed.".into(),
-            },
+        Detected::One(Desktop::KdePlasma) => Decision::Install {
+            desktop: Desktop::KdePlasma,
+            driver: "kde-uinput",
+            role,
         },
         Detected::One(Desktop::Gnome) => Decision::Refuse {
             detected,
@@ -216,6 +209,24 @@ pub fn install_hyprland(
     layout: &InstallLayout,
     role: RoleChoice,
 ) -> Result<()> {
+    install_release(from, layout, Desktop::Hyprland, "hyprland", role)
+}
+
+/// Copy the same release binaries, and record that this machine uses
+/// /dev/uinput: to inject as a client, and as a host for the click that
+/// gives the edge strip keyboard focus (KWin grants the pointer lock only
+/// then). Does not start a process and does not open a port.
+pub fn install_kde(from: &Path, layout: &InstallLayout, role: RoleChoice) -> Result<()> {
+    install_release(from, layout, Desktop::KdePlasma, "kde-uinput", role)
+}
+
+fn install_release(
+    from: &Path,
+    layout: &InstallLayout,
+    desktop: Desktop,
+    driver: &str,
+    role: RoleChoice,
+) -> Result<()> {
     let cli = from.join("aetherflow");
     let gui = from.join("aetherflow-gui");
     if !cli.is_file() {
@@ -242,50 +253,10 @@ pub fn install_hyprland(
         DESKTOP_FILE,
     )?;
     let record = format!(
-        "desktop = \"hyprland\"\ndriver = \"hyprland\"\nrole = \"{}\"\n",
+        "desktop = \"{}\"\ndriver = \"{driver}\"\nrole = \"{}\"\n",
+        desktop_name(desktop),
         role_name(role)
     );
-    fs::write(&layout.record_path, record)?;
-    Ok(())
-}
-
-/// Copy the same release binaries, and record that this machine injects
-/// with uinput. Does not start a process and does not open a port.
-/// The caller must already have decided a KDE client.
-pub fn install_kde_client(
-    from: &Path,
-    layout: &InstallLayout,
-    role: RoleChoice,
-) -> Result<()> {
-    if role != RoleChoice::Client {
-        bail!("KDE Plasma cannot be the host");
-    }
-    let cli = from.join("aetherflow");
-    let gui = from.join("aetherflow-gui");
-    if !cli.is_file() {
-        bail!(
-            "missing {} — build the release binaries before installing",
-            cli.display()
-        );
-    }
-    if !gui.is_file() {
-        bail!(
-            "missing {} — build the release binaries before installing",
-            gui.display()
-        );
-    }
-    fs::create_dir_all(&layout.bin_dir)?;
-    fs::create_dir_all(&layout.applications_dir)?;
-    if let Some(parent) = layout.record_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    copy_exe(&cli, &layout.bin_dir.join("aetherflow"))?;
-    copy_exe(&gui, &layout.bin_dir.join("aetherflow-gui"))?;
-    fs::write(
-        layout.applications_dir.join("aetherflow-gui.desktop"),
-        DESKTOP_FILE,
-    )?;
-    let record = "desktop = \"kde-plasma\"\ndriver = \"kde-uinput\"\nrole = \"client\"\n";
     fs::write(&layout.record_path, record)?;
     Ok(())
 }
@@ -358,7 +329,9 @@ mod tests {
                     );
                     assert!(!reason.to_ascii_lowercase().contains("installed the hyprland driver"));
                 }
-                Decision::Install { .. } => panic!("{name} must not install"),
+                Decision::Install { driver, .. } => {
+                    assert_ne!(driver, "hyprland", "{name} must not get the Hyprland driver")
+                }
             }
         }
     }
@@ -422,23 +395,16 @@ mod tests {
     }
 
     #[test]
-    fn kde_client_gets_uinput_and_kde_host_does_not() {
-        let client = decide(detect(&env_named("KDE")), RoleChoice::Client);
-        assert_eq!(
-            client,
-            Decision::Install {
-                desktop: Desktop::KdePlasma,
-                driver: "kde-uinput",
-                role: RoleChoice::Client,
-            }
-        );
-        let host = decide(detect(&env_named("KDE")), RoleChoice::Host);
-        match host {
-            Decision::Refuse { reason, .. } => {
-                assert!(reason.contains("cannot be the computer with the keyboard"));
-                assert!(reason.contains("was not installed"));
-            }
-            Decision::Install { .. } => panic!("KDE must not be installed as host"),
+    fn kde_gets_uinput_as_client_and_as_host() {
+        for role in [RoleChoice::Client, RoleChoice::Host] {
+            assert_eq!(
+                decide(detect(&env_named("KDE")), role),
+                Decision::Install {
+                    desktop: Desktop::KdePlasma,
+                    driver: "kde-uinput",
+                    role,
+                }
+            );
         }
         for name in ["GNOME", "COSMIC"] {
             let decision = decide(detect(&env_named(name)), RoleChoice::Client);
@@ -465,14 +431,17 @@ mod tests {
             applications_dir: root.join("applications"),
             record_path: root.join("config").join("install.toml"),
         };
-        install_kde_client(&from, &layout, RoleChoice::Client).unwrap();
+        install_kde(&from, &layout, RoleChoice::Client).unwrap();
         let record = fs::read_to_string(&layout.record_path).unwrap();
+        assert!(record.contains("desktop = \"kde-plasma\""));
         assert!(record.contains("driver = \"kde-uinput\""));
         assert!(record.contains("role = \"client\""));
         assert!(!record.contains("hyprland"));
         assert!(layout.bin_dir.join("aetherflow").is_file());
         assert!(!root.join("24801").exists());
-        assert!(install_kde_client(&from, &layout, RoleChoice::Host).is_err());
+        install_kde(&from, &layout, RoleChoice::Host).unwrap();
+        let record = fs::read_to_string(&layout.record_path).unwrap();
+        assert!(record.contains("role = \"host\""));
         let _ = fs::remove_dir_all(&root);
     }
 }
