@@ -53,14 +53,15 @@ output_entry_new(AetherWaylandCtx *ctx)
     if (ctx->output_count >= ctx->output_capacity) {
         int new_cap = ctx->output_capacity ? ctx->output_capacity * 2
                                             : AETHER_OUTPUT_INITIAL_CAPACITY;
-        struct AetherOutputEntry *grown =
+        struct AetherOutputEntry **grown =
             realloc(ctx->outputs, (size_t)new_cap * sizeof(*grown));
         if (!grown) return NULL;
         ctx->outputs = grown;
         ctx->output_capacity = new_cap;
     }
-    struct AetherOutputEntry *entry = &ctx->outputs[ctx->output_count++];
-    memset(entry, 0, sizeof(*entry));
+    struct AetherOutputEntry *entry = calloc(1, sizeof(*entry));
+    if (!entry) return NULL;
+    ctx->outputs[ctx->output_count++] = entry;
     return entry;
 }
 
@@ -216,16 +217,18 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
     if (!ctx || !ctx->outputs)
         return;
     for (int i = 0; i < ctx->output_count; i++) {
-        struct AetherOutputEntry *entry = &ctx->outputs[i];
+        struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->global_name != name)
             continue;
         if (entry->xdg_output)
             zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output)
             wl_output_destroy(entry->output);
+        free(entry);
         int remain = ctx->output_count - i - 1;
         if (remain > 0) {
-            memmove(entry, entry + 1, (size_t)remain * sizeof(*entry));
+            memmove(&ctx->outputs[i], &ctx->outputs[i + 1],
+                (size_t)remain * sizeof(ctx->outputs[0]));
         }
         ctx->output_count--;
         return;
@@ -262,7 +265,7 @@ AetherWaylandCtx* aether_wayland_connect(void)
      * in the registry stream, including after some wl_outputs. */
     if (ctx->xdg_output_mgr) {
         for (int i = 0; i < ctx->output_count; i++) {
-            struct AetherOutputEntry *entry = &ctx->outputs[i];
+            struct AetherOutputEntry *entry = ctx->outputs[i];
             entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(
                 ctx->xdg_output_mgr, entry->output);
             if (entry->xdg_output) {
@@ -282,9 +285,10 @@ void aether_wayland_disconnect(AetherWaylandCtx *ctx)
 {
     if (!ctx) return;
     for (int i = 0; i < ctx->output_count; i++) {
-        struct AetherOutputEntry *entry = &ctx->outputs[i];
+        struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->xdg_output) zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output) wl_output_destroy(entry->output);
+        free(entry);
     }
     free(ctx->outputs);
     if (ctx->display) wl_display_flush(ctx->display);
@@ -341,7 +345,7 @@ int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,
 
     int written = 0;
     for (int i = 0; i < ctx->output_count && written < max_monitors; i++) {
-        const struct AetherOutputEntry *entry = &ctx->outputs[i];
+        const struct AetherOutputEntry *entry = ctx->outputs[i];
         struct AetherMonitorInfo *info = &out[written];
 
         info->id = entry->global_name;
@@ -409,7 +413,7 @@ aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id)
 {
     if (!ctx || id == 0) return NULL;
     for (int i = 0; i < ctx->output_count; i++) {
-        if (ctx->outputs[i].global_name == id) return ctx->outputs[i].output;
+        if (ctx->outputs[i]->global_name == id) return ctx->outputs[i]->output;
     }
     return NULL;
 }

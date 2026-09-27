@@ -105,6 +105,8 @@ struct edge_capture {
     /* Button/key capture callbacks (registered via watch_button/watch_key) */
     aether_button_callback button_callback;
     void *button_user_data;
+    aether_axis_callback axis_callback;
+    void *axis_user_data;
     struct wl_keyboard *keyboard;
     aether_key_callback key_callback;
     void *key_user_data;
@@ -429,7 +431,19 @@ static void handle_pointer_button(void *data, struct wl_pointer *pointer,
 
 static void handle_pointer_axis(void *data, struct wl_pointer *pointer,
     uint32_t time, uint32_t axis, wl_fixed_t value)
-{ (void)data; (void)pointer; (void)time; (void)axis; (void)value; }
+{
+    (void)pointer; (void)time;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->axis_callback) return;
+    /* Same scoping as handle_pointer_button: only arrives while the cursor
+     * is on our strip. Value is in surface pixels, positive = down/right. */
+    double v = wl_fixed_to_double(value);
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        ec->axis_callback(0.0, v, ec->axis_user_data);
+    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        ec->axis_callback(v, 0.0, ec->axis_user_data);
+    }
+}
 
 static void handle_pointer_frame(void *data, struct wl_pointer *pointer)
 { (void)data; (void)pointer; }
@@ -541,6 +555,15 @@ aether_edge_capture_watch_button(struct edge_capture *ec,
     if (!ec) return;
     ec->button_callback = callback;
     ec->button_user_data = user_data;
+}
+
+void
+aether_edge_capture_watch_axis(struct edge_capture *ec,
+    aether_axis_callback callback, void *user_data)
+{
+    if (!ec) return;
+    ec->axis_callback = callback;
+    ec->axis_user_data = user_data;
 }
 
 static void

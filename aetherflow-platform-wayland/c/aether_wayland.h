@@ -32,7 +32,10 @@ struct AetherWaylandCtx {
      * registry roundtrips in aether_wayland_connect() and kept in a fixed
      * array -- AETHER_MAX_MONITORS is a generous real-world ceiling, not a
      * protocol limit. */
-    struct AetherOutputEntry *outputs;
+    /* Array of pointers, not entries: each entry is the user_data of its
+     * wl_output/xdg_output listeners, so it must never move when the
+     * array grows or an output is removed. */
+    struct AetherOutputEntry **outputs;
     int output_count;
     int output_capacity;
 };
@@ -125,6 +128,7 @@ enum aether_edge {
 // Leave, since it identifies which strip fired, not a runtime direction.
 typedef void (*aether_edge_capture_callback)(bool entered, int edge, void *user_data);
 typedef void (*aether_button_callback)(uint32_t button, bool pressed, void *user_data);
+typedef void (*aether_axis_callback)(double dx, double dy, void *user_data);
 typedef void (*aether_key_callback)(uint32_t key, bool pressed, void *user_data);
 // `num_lock`/`caps_lock` are the real keyboard's current locked state,
 // decoded from the standard "evdev" XKB rules' Mod2/Lock bits -- see
@@ -183,6 +187,8 @@ void aether_edge_capture_release_at(struct edge_capture *ec, AetherWaylandCtx *c
 // on-demand layer-surface keyboard_interactivity already set there).
 void aether_edge_capture_watch_button(struct edge_capture *ec,
     aether_button_callback callback, void *user_data);
+void aether_edge_capture_watch_axis(struct edge_capture *ec,
+    aether_axis_callback callback, void *user_data);
 void aether_edge_capture_watch_key(struct edge_capture *ec, AetherWaylandCtx *ctx,
     aether_key_callback callback, void *user_data);
 

@@ -179,6 +179,11 @@ extern "C" {
         callback: extern "C" fn(u32, bool, *mut c_void),
         user_data: *mut c_void,
     );
+    fn aether_edge_capture_watch_axis(
+        ec: *mut EdgeCaptureOpaque,
+        callback: extern "C" fn(f64, f64, *mut c_void),
+        user_data: *mut c_void,
+    );
     fn aether_edge_capture_watch_key(
         ec: *mut EdgeCaptureOpaque,
         ctx: *mut CtxOpaque,
@@ -732,12 +737,15 @@ impl InputInject for WaylandInjector {
         info!(platform, flattens, "host platform noted for motion handling");
     }
 
-    fn set_locked_modifiers(&self, num_lock: bool, caps_lock: bool) {
+    /// Caps Lock follows the host. Num Lock follows the "Number pad"
+    /// setting instead: it is the user's explicit choice, and the host's
+    /// Num Lock would otherwise undo it on every modifier change.
+    fn set_locked_modifiers(&self, _num_lock: bool, caps_lock: bool) {
         let state = self.state.lock().unwrap();
         if state.keyboard.is_null() {
             return;
         }
-        unsafe { aether_keyboard_set_locked_modifiers(state.keyboard, num_lock, caps_lock) };
+        unsafe { aether_keyboard_set_locked_modifiers(state.keyboard, state.numpad, caps_lock) };
     }
 
     async fn enter_at(&self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
@@ -936,6 +944,9 @@ mod capture {
         /// compositor dropped can't eat a later real one.
         swallow_clicks: u8,
         swallow_until: Option<std::time::Instant>,
+        /// Fractional scroll pixels not yet sent (the wire carries whole
+        /// pixels; touchpads report fractions).
+        scroll_remainder: (f64, f64),
     }
 
     impl Default for CaptureState {
@@ -948,6 +959,7 @@ mod capture {
                 last_y: 0,
                 swallow_clicks: 0,
                 swallow_until: None,
+                scroll_remainder: (0.0, 0.0),
             }
         }
     }
@@ -1200,6 +1212,23 @@ mod capture {
         let platform_button = evdev_button_to_platform(button);
         let state = if pressed { MouseButtonState::Pressed } else { MouseButtonState::Released };
         let _ = cb_ctx.tx.send(CaptureEvent::Button { button: platform_button, state });
+    }
+
+    extern "C" fn axis_capture_trampoline(dx: f64, dy: f64, user_data: *mut c_void) {
+        // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+        let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+
+        let mut cap_state = cb_ctx.state.lock().unwrap();
+        if !cap_state.entered {
+            return;
+        }
+        let (rx, ry) = cap_state.scroll_remainder;
+        let (tx, ty) = (rx + dx, ry + dy);
+        let (sx, sy) = (tx.trunc(), ty.trunc());
+        cap_state.scroll_remainder = (tx - sx, ty - sy);
+        if sx != 0.0 || sy != 0.0 {
+            let _ = cb_ctx.tx.send(CaptureEvent::Scroll { dx: sx as i32, dy: sy as i32 });
+        }
     }
 
     extern "C" fn key_capture_trampoline(evdev_key: u32, pressed: bool, user_data: *mut c_void) {
@@ -1462,6 +1491,7 @@ mod capture {
                 for &ec in &ecs {
                     unsafe {
                         aether_edge_capture_watch_button(ec, button_capture_trampoline, cb_ctx_ptr);
+                        aether_edge_capture_watch_axis(ec, axis_capture_trampoline, cb_ctx_ptr);
                         aether_edge_capture_watch_key(ec, ctx, key_capture_trampoline, cb_ctx_ptr);
                         aether_edge_capture_watch_modifiers(ec, ctx, modifiers_capture_trampoline, cb_ctx_ptr);
                     }

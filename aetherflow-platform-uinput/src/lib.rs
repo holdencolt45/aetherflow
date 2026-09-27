@@ -32,12 +32,19 @@ mod imp {
     const MAX_KEY: u16 = 248;
     /// One wheel notch in the kernel's hi-res scroll units.
     const HI_RES_PER_NOTCH: i32 = 120;
+    /// Wire scroll is in pixels; Wayland compositors report one wheel
+    /// notch as 15.
+    const PIXELS_PER_NOTCH: i32 = 15;
+    const HI_RES_PER_PIXEL: i32 = HI_RES_PER_NOTCH / PIXELS_PER_NOTCH;
 
     struct State {
         keyboard: VirtualDevice,
         mouse: VirtualDevice,
         held_keys: HashSet<u16>,
         held_buttons: HashSet<u16>,
+        /// Hi-res scroll not yet emitted as a whole legacy REL_WHEEL /
+        /// REL_HWHEEL notch (x, y).
+        wheel_remainder: (i32, i32),
     }
 
     pub struct UinputInjector {
@@ -87,6 +94,7 @@ mod imp {
                     mouse,
                     held_keys: HashSet::new(),
                     held_buttons: HashSet::new(),
+                    wheel_remainder: (0, 0),
                 }),
             })
         }
@@ -137,22 +145,38 @@ mod imp {
             Ok(())
         }
 
-        /// Wire scroll values are in lines; positive `dy` scrolls down and
+        /// Wire scroll values are pixels; positive `dy` scrolls down and
         /// positive `dx` scrolls right (evdev's vertical wheel is inverted).
+        /// Hi-res units go out as they arrive; the legacy notch axes only
+        /// once a whole notch has accumulated, so smooth scrolling isn't
+        /// turned into one full notch per event.
         async fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
             let mut events = Vec::with_capacity(4);
             if dy != 0 {
-                events.push(rel(RelativeAxisType::REL_WHEEL, -dy));
-                events.push(rel(RelativeAxisType::REL_WHEEL_HI_RES, -dy * HI_RES_PER_NOTCH));
+                let hi = -dy * HI_RES_PER_PIXEL;
+                events.push(rel(RelativeAxisType::REL_WHEEL_HI_RES, hi));
+                s.wheel_remainder.1 += hi;
+                let notches = s.wheel_remainder.1 / HI_RES_PER_NOTCH;
+                if notches != 0 {
+                    events.push(rel(RelativeAxisType::REL_WHEEL, notches));
+                    s.wheel_remainder.1 -= notches * HI_RES_PER_NOTCH;
+                }
             }
             if dx != 0 {
-                events.push(rel(RelativeAxisType::REL_HWHEEL, dx));
-                events.push(rel(RelativeAxisType::REL_HWHEEL_HI_RES, dx * HI_RES_PER_NOTCH));
+                let hi = dx * HI_RES_PER_PIXEL;
+                events.push(rel(RelativeAxisType::REL_HWHEEL_HI_RES, hi));
+                s.wheel_remainder.0 += hi;
+                let notches = s.wheel_remainder.0 / HI_RES_PER_NOTCH;
+                if notches != 0 {
+                    events.push(rel(RelativeAxisType::REL_HWHEEL, notches));
+                    s.wheel_remainder.0 -= notches * HI_RES_PER_NOTCH;
+                }
             }
             if events.is_empty() {
                 return Ok(());
             }
-            self.state.lock().unwrap().mouse.emit(&events)?;
+            s.mouse.emit(&events)?;
             Ok(())
         }
 
