@@ -189,10 +189,18 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
         .collect();
     let local_union = union(&local_rects).unwrap_or(canvas);
 
+    // `peer` is in the same raw monitor-pixel units as `local_w`/`local_h`
+    // (that's what lets the scale calc above reserve room for it alongside
+    // the real monitors) -- it must go through the same `* scale` as
+    // `local_rects` before it's used as an on-screen size, or it's drawn
+    // at its raw size while the monitors next to it are scaled down,
+    // spilling past the canvas/window edge at anything but a huge window.
+    let peer_screen = peer * scale;
+
     let mut peer_rect = if let Some(pos) = *drag {
-        Rect::from_min_size(pos, peer)
+        Rect::from_min_size(pos, peer_screen)
     } else {
-        parked(local_union, peer, edge)
+        parked(local_union, peer_screen, edge)
     };
 
     let pointer = response.interact_pointer_pos();
@@ -206,13 +214,13 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     if let Some(origin_pos) = drag.as_mut() {
         if response.dragged() {
             *origin_pos += response.drag_delta();
-            peer_rect = Rect::from_min_size(*origin_pos, peer);
+            peer_rect = Rect::from_min_size(*origin_pos, peer_screen);
         }
     }
     if response.drag_stopped() && drag.is_some() {
         *edge = nearest_edge(local_union, peer_rect.center()).to_string();
         *drag = None;
-        peer_rect = parked(local_union, peer, edge);
+        peer_rect = parked(local_union, peer_screen, edge);
     }
 
     for (monitor, rect) in monitors.iter().zip(local_rects.iter()) {
