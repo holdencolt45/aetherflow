@@ -22,6 +22,7 @@ use aetherflow_platform::{
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream;
+#[cfg(target_os = "windows")]
 use std::collections::HashSet;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicBool;

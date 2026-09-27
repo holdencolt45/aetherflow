@@ -794,18 +794,6 @@ mod capture {
             Self { monitors }
         }
 
-        /// Finds which monitor contains the given point.
-        pub fn find_monitor_at_point(&self, x: i32, y: i32) -> Option<usize> {
-            for (idx, monitor) in self.monitors.iter().enumerate() {
-                if x >= monitor.x && x < (monitor.x + monitor.width as i32)
-                    && y >= monitor.y && y < (monitor.y + monitor.height as i32)
-                {
-                    return Some(idx);
-                }
-            }
-            None
-        }
-
         /// Returns the center point of a monitor in virtual desktop coordinates.
         pub fn monitor_center(&self, idx: usize) -> Option<(f64, f64)> {
             let monitor = self.monitors.get(idx)?;
@@ -813,22 +801,6 @@ mod capture {
                 (monitor.x + monitor.width as i32 / 2) as f64,
                 (monitor.y + monitor.height as i32 / 2) as f64,
             ))
-        }
-
-        /// Checks if a point is near any edge of its monitor (within margin).
-        pub fn is_near_edge(&self, monitor_idx: usize, x: f64, y: f64) -> bool {
-            let margin = 5.0; // pixels from edge to trigger capture
-            let monitor = match self.monitors.get(monitor_idx) {
-                Some(m) => m,
-                None => return false,
-            };
-
-            let x_min = monitor.x as f64 + margin;
-            let y_min = monitor.y as f64 + margin;
-            let x_max = (monitor.x + monitor.width as i32) as f64 - margin;
-            let y_max = (monitor.y + monitor.height as i32) as f64 - margin;
-
-            x <= x_min || y <= y_min || x >= x_max || y >= y_max
         }
 
         /// Given a crossed edge (matches C's `enum aether_edge`: 0=top,
@@ -868,59 +840,6 @@ mod capture {
                 .unwrap_or(0)
         }
 
-        /// Finds which adjacent monitor the cursor is moving toward.
-        pub fn find_target_monitor(&self, current_idx: usize, x: f64, y: f64) -> Option<usize> {
-            let current = self.monitors.get(current_idx)?;
-
-            for (idx, monitor) in self.monitors.iter().enumerate() {
-                if idx == current_idx {
-                    continue;
-                }
-
-                // Check if cursor is past the barrier between current and target monitor.
-                let current_right = (current.x + current.width as i32) as f64;
-                let current_bottom = (current.y + current.height as i32) as f64;
-                let current_left = current.x as f64;
-                let current_top = current.y as f64;
-
-                let target_right = (monitor.x + monitor.width as i32) as f64;
-                let target_bottom = (monitor.y + monitor.height as i32) as f64;
-                let target_left = monitor.x as f64;
-                let target_top = monitor.y as f64;
-
-                // Check right barrier (current -> target to the right)
-                if x >= current_right && y >= current_top && y < current_bottom
-                    && x <= target_right && y >= target_top && y < target_bottom
-                {
-                    return Some(idx);
-                }
-
-                // Check left barrier (current -> target to the left)
-                if x <= current_left && y >= current_top && y < current_bottom
-                    && x >= target_left && x <= target_right
-                    && y >= target_top && y < target_bottom
-                {
-                    return Some(idx);
-                }
-
-                // Check bottom barrier (current -> target below)
-                if y >= current_bottom && x >= current_left && x < current_right
-                    && y <= target_bottom && x >= target_left && x < target_right
-                {
-                    return Some(idx);
-                }
-
-                // Check top barrier (current -> target above)
-                if y <= current_top && x >= current_left && x < current_right
-                    && y >= target_top && y <= target_bottom
-                    && x >= target_left && x < target_right
-                {
-                    return Some(idx);
-                }
-            }
-
-            None
-        }
     }
 
     // ========================================================================

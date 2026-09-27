@@ -30,7 +30,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::warn;
 
 // ============================================================================
 // INJECTION MODULE — unchanged from original
