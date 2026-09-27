@@ -20,7 +20,7 @@ path. Read "What actually works" below before testing.
 | Wayland: virtual-pointer/virtual-keyboard injection | ✅ Works on compositors that expose `zwlr_virtual_pointer_manager_v1` + `zwp_virtual_keyboard_manager_v1` (Hyprland; **not** KWin) |
 | KDE/KWin: input injection via `/dev/uinput` | ✅ Works — automatic fallback when the compositor lacks the wlroots virtual-input protocols; see `aetherflow-platform-uinput` |
 | Wayland: edge capture (layer-shell surface + pointer-constraints lock + relative-pointer motion) | ✅ Works, live-verified end-to-end on Hyprland (see `aetherflow-platform-wayland`'s module doc for the verification details) |
-| Wayland: clipboard (`zwlr_data_control_manager_v1`) | ✅ Works, verified both directions against the system clipboard |
+| Wayland: clipboard (`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` on compositors that only implement the older wlr protocol) | ✅ Works both directions, verified against the system clipboard on both Hyprland (`zwlr_`) and KDE/KWin (`ext_`) |
 | macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md) |
 | Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
 | Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
