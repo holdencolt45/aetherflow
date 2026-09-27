@@ -126,11 +126,11 @@ for i in 0..<Int(count) {
 /// `edge` is `left`, `right`, `top`, or `bottom`. `drag` is the peer's
 /// canvas position while the pointer is down.
 pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
-    ui.label("Drag the other computer to the side it sits on.");
+    ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
     let monitors = monitors();
     let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
     let painter = ui.painter_at(canvas);
-    painter.rect_filled(canvas, 4.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(canvas, 6.0, ui.visuals().extreme_bg_color);
 
     let (min_x, min_y, max_x, max_y) = bounds(&monitors);
     let local_w = (max_x - min_x).max(1) as f32;
@@ -213,10 +213,7 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
         contrast_text(ui.visuals().selection.bg_fill, ui.visuals().text_color()),
     );
 
-    ui.label(format!(
-        "Other computer sits on the {} of this machine.",
-        edge_word(edge)
-    ));
+    ui.label(format!("Other computer sits on the {} of this machine.", edge_word(edge)));
 }
 
 fn bounds(monitors: &[Monitor]) -> (i32, i32, i32, i32) {
