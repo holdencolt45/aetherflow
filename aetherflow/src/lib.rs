@@ -283,7 +283,8 @@ fn build_session_role(
             // pointer-acceleration flattening and the number-pad lock.
             // uinput is only for a compositor that has neither -- it does
             // not lock NumLock and does not warp.
-            if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
+            let force_uinput = std::env::var("AETHERFLOW_FORCE_UINPUT").is_ok();
+            if !force_uinput && injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
                 injector.set_flatten_mac_accel(flatten_mac_accel);
                 injector.set_numpad(numpad);
                 Ok(SessionRole::Client {
