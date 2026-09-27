@@ -169,14 +169,23 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     let (min_x, min_y, max_x, max_y) = bounds(&monitors);
     let local_w = (max_x - min_x).max(1) as f32;
     let local_h = (max_y - min_y).max(1) as f32;
+    // `peer` is a fixed on-screen icon size (its 56..90px clamp only makes
+    // sense as screen pixels) -- give it its own reserved strip along
+    // whichever edge it actually parks on, then fit+center the real
+    // monitors in what's left, rather than shrinking a shared "local vs.
+    // peer" budget that has no idea which side the peer lands on.
     let peer = peer_size(local_w, local_h);
     let margin = 28.0;
-    let scale = ((canvas.width() - margin * 2.0) / (local_w + peer.x * 2.0))
-        .min((canvas.height() - margin * 2.0) / (local_h + peer.y * 2.0))
+    let gap = 10.0;
+    let content = canvas.shrink(margin);
+    let (local_area, peer_area) = split_for_edge(content, peer, edge, gap);
+
+    let scale = (local_area.width() / local_w)
+        .min(local_area.height() / local_h)
         .max(0.01);
     let origin = Pos2::new(
-        canvas.center().x - local_w * scale * 0.5,
-        canvas.center().y - local_h * scale * 0.5,
+        local_area.center().x - local_w * scale * 0.5,
+        local_area.center().y - local_h * scale * 0.5,
     );
 
     let local_rects: Vec<Rect> = monitors
@@ -189,18 +198,10 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
         .collect();
     let local_union = union(&local_rects).unwrap_or(canvas);
 
-    // `peer` is in the same raw monitor-pixel units as `local_w`/`local_h`
-    // (that's what lets the scale calc above reserve room for it alongside
-    // the real monitors) -- it must go through the same `* scale` as
-    // `local_rects` before it's used as an on-screen size, or it's drawn
-    // at its raw size while the monitors next to it are scaled down,
-    // spilling past the canvas/window edge at anything but a huge window.
-    let peer_screen = peer * scale;
-
     let mut peer_rect = if let Some(pos) = *drag {
-        Rect::from_min_size(pos, peer_screen)
+        Rect::from_min_size(pos, peer)
     } else {
-        parked(local_union, peer_screen, edge)
+        Rect::from_center_size(peer_area.center(), peer)
     };
 
     let pointer = response.interact_pointer_pos();
@@ -214,13 +215,14 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     if let Some(origin_pos) = drag.as_mut() {
         if response.dragged() {
             *origin_pos += response.drag_delta();
-            peer_rect = Rect::from_min_size(*origin_pos, peer_screen);
+            peer_rect = Rect::from_min_size(*origin_pos, peer);
         }
     }
     if response.drag_stopped() && drag.is_some() {
         *edge = nearest_edge(local_union, peer_rect.center()).to_string();
         *drag = None;
-        peer_rect = parked(local_union, peer_screen, edge);
+        let (_, settled_area) = split_for_edge(content, peer, edge, gap);
+        peer_rect = Rect::from_center_size(settled_area.center(), peer);
     }
 
     for (monitor, rect) in monitors.iter().zip(local_rects.iter()) {
@@ -282,16 +284,53 @@ fn peer_size(local_w: f32, local_h: f32) -> Vec2 {
     Vec2::new(w, h)
 }
 
-fn parked(local: Rect, peer: Vec2, edge: &str) -> Rect {
-    let gap = 10.0;
-    let center = local.center();
-    let min = match edge {
-        "left" => Pos2::new(local.min.x - gap - peer.x, center.y - peer.y * 0.5),
-        "top" => Pos2::new(center.x - peer.x * 0.5, local.min.y - gap - peer.y),
-        "bottom" => Pos2::new(center.x - peer.x * 0.5, local.max.y + gap),
-        _ => Pos2::new(local.max.x + gap, center.y - peer.y * 0.5),
-    };
-    Rect::from_min_size(min, peer)
+/// Splits `content` into (local monitors' area, peer icon's reserved strip)
+/// along whichever edge the peer sits on, so the two never have to share a
+/// single fudge-factor budget: the peer's strip is exactly `peer`'s size
+/// (plus `gap`) on the relevant axis, full-`content`-sized on the other,
+/// and the local area gets everything left over.
+fn split_for_edge(content: Rect, peer: Vec2, edge: &str, gap: f32) -> (Rect, Rect) {
+    match edge {
+        "left" => {
+            let peer_area = Rect::from_min_size(content.min, Vec2::new(peer.x, content.height()));
+            let local_area = Rect::from_min_size(
+                Pos2::new(content.min.x + peer.x + gap, content.min.y),
+                Vec2::new((content.width() - peer.x - gap).max(1.0), content.height()),
+            );
+            (local_area, peer_area)
+        }
+        "top" => {
+            let peer_area = Rect::from_min_size(content.min, Vec2::new(content.width(), peer.y));
+            let local_area = Rect::from_min_size(
+                Pos2::new(content.min.x, content.min.y + peer.y + gap),
+                Vec2::new(content.width(), (content.height() - peer.y - gap).max(1.0)),
+            );
+            (local_area, peer_area)
+        }
+        "bottom" => {
+            let local_area = Rect::from_min_size(
+                content.min,
+                Vec2::new(content.width(), (content.height() - peer.y - gap).max(1.0)),
+            );
+            let peer_area = Rect::from_min_size(
+                Pos2::new(content.min.x, content.max.y - peer.y),
+                Vec2::new(content.width(), peer.y),
+            );
+            (local_area, peer_area)
+        }
+        _ => {
+            // right (default)
+            let local_area = Rect::from_min_size(
+                content.min,
+                Vec2::new((content.width() - peer.x - gap).max(1.0), content.height()),
+            );
+            let peer_area = Rect::from_min_size(
+                Pos2::new(content.max.x - peer.x, content.min.y),
+                Vec2::new(peer.x, content.height()),
+            );
+            (local_area, peer_area)
+        }
+    }
 }
 
 fn nearest_edge(local: Rect, peer_center: Pos2) -> &'static str {
