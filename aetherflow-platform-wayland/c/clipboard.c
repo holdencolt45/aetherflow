@@ -100,7 +100,7 @@ static const char *FILE_LIST_MIME_PREFERENCE[] = {
 };
 
 /* An image copy is the thing a text-only picker drops. Prefer a picture
- * when one is offered; text-only copies do not advertise image/*. */
+ * when one is offered; text-only copies do not advertise an image mime. */
 static const char *IMAGE_MIME_PREFERENCE[] = {
     "image/png",
     "image/jpeg",

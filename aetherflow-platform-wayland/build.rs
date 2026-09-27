@@ -5,7 +5,7 @@
 //! which repeatedly broke across upstream releases.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn pkg_config_var(pkg: &str, var: &str) -> String {
@@ -19,7 +19,7 @@ fn pkg_config_var(pkg: &str, var: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-fn generate_protocol(scanner: &str, xml: &PathBuf, out_dir: &PathBuf, name: &str) -> (PathBuf, PathBuf) {
+fn generate_protocol(scanner: &str, xml: &Path, out_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
     let header = out_dir.join(format!("protocol-{name}-client.h"));
     let code = out_dir.join(format!("protocol-{name}-client-protocol.c"));
 
