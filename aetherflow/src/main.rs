@@ -1,4 +1,4 @@
-use aetherflow_core::{fingerprint_of, AetherClient, AetherServer, CertManager, PairManager, SessionRole};
+use aetherflow_core::{fingerprint_of, AetherClient, AetherServer, CertManager, PairManager};
 use aetherflow_platform::Edge;
 use aetherflow_proto::v1::{envelope::Msg, Envelope, Hello};
 use anyhow::{Context, Result};
@@ -94,6 +94,11 @@ enum Commands {
         /// for plain 1:1 motion.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         flatten_mac_accel: bool,
+        /// As a controlled (client) machine, lock Num Lock so the other
+        /// computer's number pad types digits. Pass --numpad=false to
+        /// leave it alone.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        numpad: bool,
         /// Bidirectionally sync a local directory with the peer's shared
         /// folder. Off by default (folder sharing is opt-in, unlike
         /// clipboard sync) -- pass a path to enable it.
@@ -128,6 +133,10 @@ enum Commands {
         /// --flatten-mac-accel=false for plain 1:1 motion.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         flatten_mac_accel: bool,
+        /// As a controlled (client) machine, lock Num Lock so the other
+        /// computer's number pad types digits. See `serve --numpad`.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        numpad: bool,
         /// Bidirectionally sync a local directory with the peer's shared
         /// folder. Off by default -- pass a path to enable it.
         #[arg(long)]
@@ -153,83 +162,13 @@ fn data_dir() -> Result<std::path::PathBuf> {
     Ok(dirs.data_dir().to_path_buf())
 }
 
-/// Builds the platform-appropriate `SessionRole` for this machine.
-/// Linux/Wayland (`aetherflow-platform-wayland`) and macOS
-/// (`aetherflow-platform-macos`) are wired up; other targets get a clear
-/// error rather than a silent no-op, since a session that "connects" but
-/// never actually relays input is worse than one that refuses to start.
-#[cfg(target_os = "linux")]
-fn build_session_role(role: Role, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
-    use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
-
-    match role {
-        Role::Host => {
-            let capture = WaylandCapture::with_edge(edge);
-            Ok(SessionRole::Host {
-                capture: Arc::new(capture),
-            })
-        }
-        Role::Client => {
-            let injector = WaylandInjector::connect()
-                .context("failed to connect to the local Wayland compositor")?;
-            // Hyprland has both protocols. Keep that path. uinput is only
-            // for a compositor that has neither, such as KWin. It cannot
-            // capture, and it cannot warp the pointer to the entry edge.
-            if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
-                injector.set_flatten_mac_accel(flatten_mac_accel);
-                Ok(SessionRole::Client {
-                    injector: Arc::new(injector),
-                })
-            } else {
-                tracing::warn!(
-                    "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
-                );
-                let uinput = aetherflow_platform_uinput::UinputInjector::new()
-                    .context("no compositor input protocols, and /dev/uinput is unavailable")?;
-                Ok(SessionRole::Client {
-                    injector: Arc::new(uinput),
-                })
-            }
+impl From<Role> for aetherflow::MachineRole {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Host => Self::Host,
+            Role::Client => Self::Client,
         }
     }
-}
-
-/// macOS: `CGEventPost`/`CGEventTapCreate`-based driver.
-#[cfg(target_os = "macos")]
-fn build_session_role(role: Role, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
-    use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
-
-    match role {
-        Role::Host => Ok(SessionRole::Host {
-            capture: Arc::new(MacOSCapture::with_edge(edge)),
-        }),
-        Role::Client => Ok(SessionRole::Client {
-            injector: Arc::new(MacOSInjector::new()),
-        }),
-    }
-}
-
-/// Windows: `SendInput` + low-level hook driver.
-#[cfg(target_os = "windows")]
-fn build_session_role(role: Role, edge: Edge, flatten_mac_accel: bool) -> Result<SessionRole> {
-    use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
-
-    match role {
-        Role::Host => Ok(SessionRole::Host {
-            capture: Arc::new(WindowsCapture::with_edge(edge)),
-        }),
-        Role::Client => Ok(SessionRole::Client {
-            injector: Arc::new(WindowsInjector::new()),
-        }),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_session_role(_role: Role, _edge: Edge, _flatten_mac_accel: bool) -> Result<SessionRole> {
-    anyhow::bail!(
-        "no platform input driver wired up for this OS yet -- Linux, macOS, and Windows \
-         are implemented so far."
-    )
 }
 
 /// Builds the platform-appropriate `Clipboard` driver, or `None` if
@@ -289,11 +228,12 @@ async fn main() -> Result<()> {
     let pair_mgr = PairManager::new(data_dir()?);
 
     match cli.command {
-        Commands::Serve { addr, name, role, edge, clipboard, flatten_mac_accel, sync_dir } => {
+        Commands::Serve { addr, name, role, edge, clipboard, flatten_mac_accel, numpad, sync_dir } => {
             let socket_addr: SocketAddr = addr.parse()?;
             let server_config = cert_mgr.build_server_config()?;
             let acceptor = TlsAcceptor::from(Arc::new(server_config));
-            let session_role = build_session_role(role, edge.into(), flatten_mac_accel)?;
+            let session_role =
+                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad)?;
             let clip = build_clipboard(clipboard)?;
             let (external, _sync_task) = match &sync_dir {
                 Some(dir) => {
@@ -322,7 +262,7 @@ async fn main() -> Result<()> {
             server.run().await?;
         }
 
-        Commands::Connect { host, port, peer, role, edge, clipboard, flatten_mac_accel, sync_dir } => {
+        Commands::Connect { host, port, peer, role, edge, clipboard, flatten_mac_accel, numpad, sync_dir } => {
             let fingerprint_hex = pair_mgr.get_peer_fingerprint(&peer)?;
             let fingerprint_bytes = hex::decode(fingerprint_hex.trim())?;
             let fingerprint: [u8; 32] = fingerprint_bytes
@@ -332,7 +272,8 @@ async fn main() -> Result<()> {
             let client_config = cert_mgr.build_client_config(fingerprint)?;
             let connector = TlsConnector::from(Arc::new(client_config));
             let client = AetherClient::new(connector);
-            let session_role = build_session_role(role, edge.into(), flatten_mac_accel)?;
+            let session_role =
+                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad)?;
             let clip = build_clipboard(clipboard)?;
             let (external, _sync_task) = match &sync_dir {
                 Some(dir) => {

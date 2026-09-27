@@ -243,7 +243,7 @@ async fn run_configured(
 }
 
 #[cfg(target_os = "linux")]
-fn build_session_role(
+pub fn build_session_role(
     role: MachineRole,
     edge: Edge,
     flatten_mac_accel: bool,
@@ -305,7 +305,7 @@ fn build_session_role(
 }
 
 #[cfg(target_os = "macos")]
-fn build_session_role(
+pub fn build_session_role(
     role: MachineRole,
     edge: Edge,
     _flatten_mac_accel: bool,
@@ -324,7 +324,7 @@ fn build_session_role(
 }
 
 #[cfg(target_os = "windows")]
-fn build_session_role(
+pub fn build_session_role(
     role: MachineRole,
     edge: Edge,
     _flatten_mac_accel: bool,
@@ -343,7 +343,7 @@ fn build_session_role(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_session_role(
+pub fn build_session_role(
     _role: MachineRole,
     _edge: Edge,
     _flatten_mac_accel: bool,
