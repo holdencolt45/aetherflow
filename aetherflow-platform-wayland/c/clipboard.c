@@ -71,6 +71,29 @@ struct aether_clipboard {
     int announce_pending;
 };
 
+/* Common text-mime aliases, several real apps disagree on which one to ask
+ * for when pasting the same plain-text content. Declared early (needed by
+ * common_source_handle_send below, well before the read-side preference
+ * list this doubles as further down). */
+static const char *TEXT_MIME_PREFERENCE[] = {
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+    NULL,
+};
+
+static bool
+is_text_mime(const char *mime)
+{
+    if (!mime) return false;
+    for (int p = 0; TEXT_MIME_PREFERENCE[p] != NULL; p++) {
+        if (strcmp(mime, TEXT_MIME_PREFERENCE[p]) == 0) return true;
+    }
+    return false;
+}
+
 /* ——————————————————————————————————————————————————————— */
 /* Backend vtable: the only place that names zwlr_ or ext_ types directly.       */
 
@@ -173,7 +196,20 @@ common_source_handle_send(struct aether_clipboard *cb, const char *mime_type, in
 {
     if (!cb || !cb->write_data || cb->write_size == 0) { close(fd); return; }
 
-    if (!cb->write_mime || !mime_type || strcmp(mime_type, cb->write_mime) != 0) {
+    /* We advertise every TEXT_MIME_PREFERENCE alias for text content (see
+     * aether_clipboard_write), so a request for any of them -- not just
+     * the exact mime string the source data arrived as -- should be
+     * served the same bytes. Requiring exact equality here rejects a
+     * request for "text/plain" when we stored write_mime as
+     * "text/plain;charset=utf-8" (semantically the same content),
+     * silently failing a plain Ctrl+V in apps that ask for a different
+     * alias than the one we happened to remember, even though the data
+     * is right there. Non-text content (images, file lists) still needs
+     * an exact match since those aliases aren't interchangeable. */
+    bool mime_ok = cb->write_mime && mime_type
+        && (strcmp(mime_type, cb->write_mime) == 0
+            || (is_text_mime(cb->write_mime) && is_text_mime(mime_type)));
+    if (!mime_ok) {
         close(fd);
         return;
     }
@@ -483,16 +519,10 @@ static const struct dc_ops ext_ops = {
  * every real desktop clipboard tool does, and it's what a cross-machine
  * text-copy use case actually wants. Falls back to whatever was offered
  * first if there's no recognizable text mime, so non-text-only selections
- * (e.g. images) still work through aether_clipboard_read() by exact mime. */
-static const char *TEXT_MIME_PREFERENCE[] = {
-    "text/plain;charset=utf-8",
-    "text/plain",
-    "UTF8_STRING",
-    "STRING",
-    "TEXT",
-    NULL,
-};
-
+ * (e.g. images) still work through aether_clipboard_read() by exact mime.
+ * (TEXT_MIME_PREFERENCE itself and is_text_mime() are declared earlier,
+ * right after the struct definition -- common_source_handle_send needs
+ * them well before this point in the file.) */
 static const char *FILE_LIST_MIME_PREFERENCE[] = {
     "text/uri-list",
     "x-special/gnome-copied-files",
@@ -722,7 +752,17 @@ aether_clipboard_write(struct aether_clipboard *cb, const char *mime,
     if (!cb->write_source) return false;
 
     cb->ops->source_add_listener(cb->write_source, cb);
-    cb->ops->source_offer(cb->write_source, mime);
+    if (is_text_mime(mime)) {
+        /* Advertise every common text-mime alias, not just the one this
+         * data happened to arrive as -- see common_source_handle_send's
+         * comment for why a single exact mime silently breaks paste in
+         * apps that ask for a different (equally valid) text alias. */
+        for (int p = 0; TEXT_MIME_PREFERENCE[p] != NULL; p++) {
+            cb->ops->source_offer(cb->write_source, TEXT_MIME_PREFERENCE[p]);
+        }
+    } else {
+        cb->ops->source_offer(cb->write_source, mime);
+    }
     cb->ops->device_set_selection(cb->device, cb->write_source);
     wl_display_roundtrip(cb->ctx->display);
 
