@@ -54,11 +54,10 @@ fn main() {
     let (_dc_h, dc_c) = generate_protocol(scanner, &protocol_dir.join("data-control.xml"), &out_dir, "dc");
     // ext-data-control-v1: the standardized, wire-identical successor to
     // wlr's data-control (KWin implements this one, never the wlr_
-    // version -- see clipboard.c's AETHER_DC_EXT half). Pulled from the
-    // system wayland-protocols package like xdg-shell below, since it's
-    // now a real (if "staging") upstream protocol, not wlroots-specific.
-    let ext_dc_xml = PathBuf::from(&wayland_protocols_dir).join("staging/ext-data-control/ext-data-control-v1.xml");
-    let (_edc_h, edc_c) = generate_protocol(scanner, &ext_dc_xml, &out_dir, "edc");
+    // version -- see clipboard.c's AETHER_DC_EXT half). Vendored rather
+    // than read from the system wayland-protocols package: it only ships
+    // there from 1.39 on, and older distros (e.g. Ubuntu 24.04) are older.
+    let (_edc_h, edc_c) = generate_protocol(scanner, &protocol_dir.join("ext-data-control-v1.xml"), &out_dir, "edc");
     let (_rp_h, rp_c) = generate_protocol(scanner, &protocol_dir.join("relative-pointer.xml"), &out_dir, "rp");
     let (_xo_h, xo_c) = generate_protocol(scanner, &protocol_dir.join("xdg-output.xml"), &out_dir, "xo");
     let xdg_xml = PathBuf::from(&wayland_protocols_dir).join("stable/xdg-shell/xdg-shell.xml");
