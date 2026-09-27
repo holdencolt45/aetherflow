@@ -14,10 +14,11 @@
 //!
 //! Scope: the common subset used by everyday typing -- letters, digits,
 //! whitespace/control keys, punctuation, arrows, function keys F1-F12,
-//! and the eight standard modifier keys. Codes outside this subset are
-//! rejected with a clear error by each driver's `key()` rather than
-//! silently mis-mapped or dropped; extending a table is just adding a
-//! match arm using the reference below, not a design change.
+//! the eight standard modifier keys, and (evdev only, for now) the
+//! numeric keypad. Codes outside this subset are rejected with a clear
+//! error by each driver's `key()` rather than silently mis-mapped or
+//! dropped; extending a table is just adding a match arm using the
+//! reference below, not a design change.
 //!
 //! Reference: USB HID Usage Tables 1.12, §10 (Keyboard/Keypad Page).
 
@@ -103,6 +104,23 @@ pub fn hid_to_evdev(hid_usage: u32) -> Option<u32> {
         0xE5 => 54,  // KEY_RIGHTSHIFT
         0xE6 => 100, // KEY_RIGHTALT
         0xE7 => 126, // KEY_RIGHTMETA
+        0x53 => 69,  // Keypad Num Lock -> KEY_NUMLOCK
+        0x54 => 98,  // Keypad / -> KEY_KPSLASH
+        0x55 => 55,  // Keypad * -> KEY_KPASTERISK
+        0x56 => 74,  // Keypad - -> KEY_KPMINUS
+        0x57 => 78,  // Keypad + -> KEY_KPPLUS
+        0x58 => 96,  // Keypad Enter -> KEY_KPENTER
+        0x59 => 79,  // Keypad 1 -> KEY_KP1
+        0x5A => 80,  // Keypad 2 -> KEY_KP2
+        0x5B => 81,  // Keypad 3 -> KEY_KP3
+        0x5C => 75,  // Keypad 4 -> KEY_KP4
+        0x5D => 76,  // Keypad 5 -> KEY_KP5
+        0x5E => 77,  // Keypad 6 -> KEY_KP6
+        0x5F => 71,  // Keypad 7 -> KEY_KP7
+        0x60 => 72,  // Keypad 8 -> KEY_KP8
+        0x61 => 73,  // Keypad 9 -> KEY_KP9
+        0x62 => 82,  // Keypad 0 -> KEY_KP0
+        0x63 => 83,  // Keypad . -> KEY_KPDOT
         _ => return None,
     })
 }
@@ -192,6 +210,23 @@ pub fn evdev_to_hid(evdev_code: u32) -> Option<u32> {
         54 => 0xE5,
         100 => 0xE6,
         126 => 0xE7,
+        69 => 0x53,
+        98 => 0x54,
+        55 => 0x55,
+        74 => 0x56,
+        78 => 0x57,
+        96 => 0x58,
+        79 => 0x59,
+        80 => 0x5A,
+        81 => 0x5B,
+        75 => 0x5C,
+        76 => 0x5D,
+        77 => 0x5E,
+        71 => 0x5F,
+        72 => 0x60,
+        73 => 0x61,
+        82 => 0x62,
+        83 => 0x63,
         _ => return None,
     })
 }
@@ -469,6 +504,23 @@ mod tests {
     #[test]
     fn evdev_round_trips_for_every_supported_hid_usage() {
         for &hid in ALL_HID_USAGES {
+            let evdev = hid_to_evdev(hid).unwrap_or_else(|| panic!("hid_to_evdev missing 0x{hid:02x}"));
+            let back = evdev_to_hid(evdev).unwrap_or_else(|| panic!("evdev_to_hid missing evdev {evdev}"));
+            assert_eq!(back, hid, "evdev round-trip mismatch for HID 0x{hid:02x}");
+        }
+    }
+
+    /// Numeric keypad HID usages -- evdev-only for now (see module doc), so
+    /// kept out of [`ALL_HID_USAGES`] rather than failing the vk/macOS
+    /// round-trip tests, which don't have keypad entries yet.
+    const KEYPAD_HID_USAGES: &[u32] = &[
+        0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61,
+        0x62, 0x63,
+    ];
+
+    #[test]
+    fn evdev_round_trips_for_every_supported_keypad_usage() {
+        for &hid in KEYPAD_HID_USAGES {
             let evdev = hid_to_evdev(hid).unwrap_or_else(|| panic!("hid_to_evdev missing 0x{hid:02x}"));
             let back = evdev_to_hid(evdev).unwrap_or_else(|| panic!("evdev_to_hid missing evdev {evdev}"));
             assert_eq!(back, hid, "evdev round-trip mismatch for HID 0x{hid:02x}");
