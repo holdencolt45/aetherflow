@@ -57,8 +57,10 @@ pub struct AetherServer {
     external: Option<ExternalBridge>,
     /// Sent in our Hello. Non-empty only when this machine is the host.
     keyboard_layout: String,
-    /// Used only when this machine is the client and the peer sent nothing.
-    layout_fallback: String,
+    /// On a client, turns the host's reported layout (possibly empty) into
+    /// the one to upload; empty means keep `us`. Supplied by the caller so
+    /// the server and connect paths validate it the same way.
+    choose_layout: fn(&str) -> String,
 }
 
 impl AetherServer {
@@ -70,7 +72,7 @@ impl AetherServer {
         clipboard: Option<Arc<dyn Clipboard>>,
         external: Option<ExternalBridge>,
         keyboard_layout: String,
-        layout_fallback: String,
+        choose_layout: fn(&str) -> String,
     ) -> Self {
         Self {
             addr,
@@ -80,7 +82,7 @@ impl AetherServer {
             clipboard,
             external,
             keyboard_layout,
-            layout_fallback,
+            choose_layout,
         }
     }
 
@@ -113,7 +115,7 @@ impl AetherServer {
             self.clipboard,
             self.external,
             self.keyboard_layout,
-            self.layout_fallback,
+            self.choose_layout,
             cancel,
         )
         .await
@@ -132,7 +134,7 @@ impl AetherServer {
         clipboard: Option<Arc<dyn Clipboard>>,
         external: Option<ExternalBridge>,
         keyboard_layout: String,
-        layout_fallback: String,
+        choose_layout: fn(&str) -> String,
         cancel: CancellationToken,
     ) -> Result<()> {
         use futures::SinkExt;
@@ -165,15 +167,8 @@ impl AetherServer {
                 );
                 role.note_peer_platform(&hello.platform);
                 if matches!(role, SessionRole::Client { .. }) {
-                    let reported = hello.keyboard_layout.trim();
-                    let chosen = if !reported.is_empty() {
-                        reported.to_string()
-                    } else {
-                        layout_fallback
-                    };
-                    if chosen.trim().is_empty() {
-                        info!("host did not report a layout; keeping us");
-                    } else {
+                    let chosen = choose_layout(&hello.keyboard_layout);
+                    if !chosen.is_empty() {
                         role.apply_host_layout(&chosen);
                     }
                 }

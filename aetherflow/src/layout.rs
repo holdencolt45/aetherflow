@@ -5,19 +5,22 @@
 
 use aetherflow_platform::keyboard_layout::sanitize_xkb;
 #[cfg(target_os = "linux")]
-use aetherflow_platform::keyboard_layout::{parse_hyprctl_kb_layout, parse_localectl_layout};
+use aetherflow_platform::keyboard_layout::{
+    parse_hyprctl_kb_layout, parse_kxkb_layout_list, parse_localectl_layout,
+};
 #[cfg(target_os = "macos")]
 use aetherflow_platform::keyboard_layout::{apple_layout_name_from_defaults, xkb_from_apple_name};
 use std::process::Command;
 
-/// What this machine puts in Hello, and the fallback used only if we are
-/// the client and the peer sent nothing.
-pub fn hello_layouts(is_host: bool) -> (String, String) {
-    if is_host {
-        (host_keyboard_layout(), String::new())
-    } else {
-        (String::new(), saved_fallback().unwrap_or_default())
+/// What this machine puts in its Hello: the host's layout, or empty on a
+/// client. Detection shells out, so it runs off the async worker threads.
+pub async fn hello_layout(is_host: bool) -> String {
+    if !is_host {
+        return String::new();
     }
+    tokio::task::spawn_blocking(host_keyboard_layout)
+        .await
+        .unwrap_or_default()
 }
 
 /// Layout to put in the host Hello. Empty means the read failed.
@@ -89,7 +92,28 @@ fn detect_host_layout() -> Option<String> {
     {
         return Some(layout);
     }
+    if let Some(layout) = kde_user_layout() {
+        return Some(layout);
+    }
     command_layout("localectl", &["status"], parse_localectl_layout)
+}
+
+/// Plasma keeps the user's own layouts in kxkbrc and only applies them when
+/// `Use=true`; otherwise it falls back to the system layout that
+/// `localectl` reports.
+#[cfg(target_os = "linux")]
+fn kde_user_layout() -> Option<String> {
+    let read = |key: &str| {
+        let out = Command::new("kreadconfig6")
+            .args(["--file", "kxkbrc", "--group", "Layout", "--key", key])
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    if read("Use")? != "true" {
+        return None;
+    }
+    parse_kxkb_layout_list(&read("LayoutList")?).and_then(|layout| sanitize_xkb(&layout))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

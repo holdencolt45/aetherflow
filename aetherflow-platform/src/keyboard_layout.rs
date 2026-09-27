@@ -80,6 +80,13 @@ pub fn parse_hyprctl_kb_layout(text: &str) -> Option<String> {
     None
 }
 
+/// First layout from KDE Plasma's per-user list
+/// (`kreadconfig6 --file kxkbrc --group Layout --key LayoutList`, e.g.
+/// `de,us`).
+pub fn parse_kxkb_layout_list(text: &str) -> Option<String> {
+    first_layout_token(text)
+}
+
 /// `X11 Layout` or `VC Keymap` from `localectl status`.
 pub fn parse_localectl_layout(text: &str) -> Option<String> {
     for key in ["X11 Layout:", "VC Keymap:"] {
@@ -192,6 +199,8 @@ mod tests {
             parse_localectl_layout("X11 Layout: gb\nVC Keymap: us\n").as_deref(),
             Some("gb")
         );
+        assert_eq!(parse_kxkb_layout_list("de,us\n").as_deref(), Some("de"));
+        assert_eq!(parse_kxkb_layout_list("\n"), None);
     }
 
     #[test]

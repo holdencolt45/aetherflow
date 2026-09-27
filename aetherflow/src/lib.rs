@@ -157,8 +157,7 @@ async fn run_configured(
                 addr: cfg.listen_addr.clone(),
             });
             let acceptor = TlsAcceptor::from(Arc::new(cert_mgr.build_server_config()?));
-            let (keyboard_layout, layout_fallback) =
-                crate::layout::hello_layouts(cfg.role == MachineRole::Host);
+            let keyboard_layout = crate::layout::hello_layout(cfg.role == MachineRole::Host).await;
             let server = AetherServer::new(
                 addr,
                 acceptor,
@@ -167,7 +166,7 @@ async fn run_configured(
                 clip,
                 external,
                 keyboard_layout,
-                layout_fallback,
+                crate::layout::layout_for_client,
             );
             server.run_until(cancel).await
         }
@@ -217,7 +216,7 @@ async fn run_configured(
             }
             let layout = crate::layout::layout_for_client(&reported_layout);
             session_role.apply_host_layout(&layout);
-            let (our_layout, _) = crate::layout::hello_layouts(cfg.role == MachineRole::Host);
+            let our_layout = crate::layout::hello_layout(cfg.role == MachineRole::Host).await;
             peer_conn
                 .stream
                 .send(Envelope {

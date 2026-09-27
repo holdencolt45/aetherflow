@@ -243,8 +243,7 @@ async fn main() -> Result<()> {
                 None => (None, None),
             };
 
-            let (keyboard_layout, layout_fallback) =
-                aetherflow::layout::hello_layouts(matches!(role, Role::Host));
+            let keyboard_layout = aetherflow::layout::hello_layout(matches!(role, Role::Host)).await;
             let server = AetherServer::new(
                 socket_addr,
                 acceptor,
@@ -253,7 +252,7 @@ async fn main() -> Result<()> {
                 clip,
                 external,
                 keyboard_layout,
-                layout_fallback,
+                aetherflow::layout::layout_for_client,
             );
             info!(
                 "AetherFlow serving on {socket_addr} (role: {role:?}, clipboard: {clipboard}, sync_dir: {:?})",
@@ -308,7 +307,7 @@ async fn main() -> Result<()> {
             }
             let layout = aetherflow::layout::layout_for_client(&reported_layout);
             session_role.apply_host_layout(&layout);
-            let (our_layout, _) = aetherflow::layout::hello_layouts(matches!(role, Role::Host));
+            let our_layout = aetherflow::layout::hello_layout(matches!(role, Role::Host)).await;
             peer_conn
                 .stream
                 .send(Envelope {
