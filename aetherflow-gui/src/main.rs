@@ -198,6 +198,25 @@ impl App {
                  acceleration curve. It only applies when the host is a Mac; a Linux or Windows \
                  host is always moved 1:1. Turn off for plain 1:1 motion from every host.",
             );
+            ui.checkbox(&mut self.cfg.numpad, "Number pad — digits from a keyboard that has one");
+            ui.horizontal(|ui| {
+                ui.label("Layout if the other computer doesn't report one");
+                egui::ComboBox::from_id_salt("layout_fallback")
+                    .selected_text(if self.cfg.keyboard_layout.is_empty() {
+                        "us".to_string()
+                    } else {
+                        self.cfg.keyboard_layout.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.keyboard_layout, String::new(), "us");
+                        for name in [
+                            "gb", "de", "fr", "es", "it", "pt", "ca", "ch", "nl", "se", "no", "dk",
+                            "fi", "pl", "ru", "jp",
+                        ] {
+                            ui.selectable_value(&mut self.cfg.keyboard_layout, name.to_string(), name);
+                        }
+                    });
+            });
         });
 
         card(ui, "Pair a computer", |ui| {
@@ -279,6 +298,7 @@ impl App {
             clipboard: self.cfg.clipboard,
             flatten_mac_accel: self.cfg.flatten_mac_accel,
             sync_dir: None,
+            numpad: self.cfg.numpad,
         };
         self.session = Some(spawn_session(cfg, &self.rt));
     }

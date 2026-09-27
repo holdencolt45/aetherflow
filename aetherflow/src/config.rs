@@ -21,6 +21,12 @@ pub struct GuiConfig {
     /// from files written before this option existed, so default to on.
     #[serde(default = "default_true")]
     pub flatten_mac_accel: bool,
+    /// Number pad. Missing file, and a file that omits the field, mean on.
+    #[serde(default = "default_numpad")]
+    pub numpad: bool,
+    /// XKB layout used only when the host does not report one. Empty means us.
+    #[serde(default)]
+    pub keyboard_layout: String,
 }
 
 fn default_true() -> bool {
@@ -40,8 +46,14 @@ impl Default for GuiConfig {
             edge: "right".into(),
             clipboard: true,
             flatten_mac_accel: true,
+            numpad: true,
+            keyboard_layout: String::new(),
         }
     }
+}
+
+fn default_numpad() -> bool {
+    true
 }
 
 impl GuiConfig {

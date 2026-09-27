@@ -21,6 +21,54 @@ struct AetherVirtualKeyboard {
 bool aether_keyboard_upload_keymap(AetherVirtualKeyboard *kb,
                                    const uint8_t *data, uint32_t size);
 
+static bool
+aether_keyboard_upload_named(AetherVirtualKeyboard *kb,
+                             const char *layout, const char *variant)
+{
+    if (!kb || !kb->keyboard || !layout || !layout[0])
+        return false;
+
+    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!xkb_ctx) return false;
+
+    struct xkb_rule_names names = {
+        .rules = NULL,
+        .model = NULL,
+        .layout = layout,
+        .variant = (variant && variant[0]) ? variant : NULL,
+        .options = NULL,
+    };
+    struct xkb_keymap *keymap = xkb_keymap_new_from_names(
+        xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!keymap) {
+        xkb_context_unref(xkb_ctx);
+        return false;
+    }
+
+    char *keymap_str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!keymap_str) {
+        xkb_keymap_unref(keymap);
+        xkb_context_unref(xkb_ctx);
+        return false;
+    }
+
+    uint32_t size = (uint32_t)strlen(keymap_str) + 1;
+    bool ok = aether_keyboard_upload_keymap(kb, (const uint8_t *)keymap_str, size);
+    free(keymap_str);
+    if (!ok) {
+        xkb_keymap_unref(keymap);
+        xkb_context_unref(xkb_ctx);
+        return false;
+    }
+
+    if (kb->xkb_state)
+        xkb_state_unref(kb->xkb_state);
+    kb->xkb_state = xkb_state_new(keymap);
+    xkb_keymap_unref(keymap);
+    xkb_context_unref(xkb_ctx);
+    return kb->xkb_state != NULL;
+}
+
 /**
  * aether_keyboard_upload_default_keymap — generate and upload a standard
  * "us" XKB keymap via libxkbcommon.
@@ -37,35 +85,14 @@ bool aether_keyboard_upload_keymap(AetherVirtualKeyboard *kb,
 static bool
 aether_keyboard_upload_default_keymap(AetherVirtualKeyboard *kb)
 {
-    struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (!xkb_ctx) return false;
+    return aether_keyboard_upload_named(kb, "us", NULL);
+}
 
-    struct xkb_rule_names names = {
-        .rules = NULL, .model = NULL, .layout = "us", .variant = NULL, .options = NULL,
-    };
-    struct xkb_keymap *keymap = xkb_keymap_new_from_names(
-        xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!keymap) {
-        xkb_context_unref(xkb_ctx);
-        return false;
-    }
-
-    char *keymap_str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    /* State holds its own ref. Hyprland does not derive Shift/Super from
-     * a virtual key() event — only from an explicit modifiers request.
-     * Track the keymap so each key can publish that mask. */
-    if (!kb->xkb_state)
-        kb->xkb_state = xkb_state_new(keymap);
-    xkb_keymap_unref(keymap);
-    xkb_context_unref(xkb_ctx);
-    if (!keymap_str) return false;
-
-    /* zwp_virtual_keyboard_v1.keymap wants the size to include the NUL
-     * terminator (matches how sway/wlroots clients typically do this). */
-    uint32_t size = (uint32_t)strlen(keymap_str) + 1;
-    bool ok = aether_keyboard_upload_keymap(kb, (const uint8_t *)keymap_str, size);
-    free(keymap_str);
-    return ok;
+bool
+aether_keyboard_set_layout(AetherVirtualKeyboard *kb,
+                           const char *layout, const char *variant)
+{
+    return aether_keyboard_upload_named(kb, layout, variant);
 }
 
 AetherVirtualKeyboard* aether_keyboard_create(AetherWaylandCtx *ctx)
@@ -183,4 +210,20 @@ bool aether_keyboard_upload_keymap(AetherVirtualKeyboard *kb,
     close(fd);
 
     return true;
+}
+
+void aether_keyboard_set_numlock(AetherVirtualKeyboard *kb, bool on)
+{
+    if (!kb || !kb->keyboard || !kb->xkb_state)
+        return;
+    struct xkb_keymap *keymap = xkb_state_get_keymap(kb->xkb_state);
+    xkb_mod_index_t idx = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_NUM);
+    if (idx == XKB_MOD_INVALID)
+        return;
+    xkb_mod_mask_t mask = (xkb_mod_mask_t)(1u << idx);
+    xkb_state_update_mask(kb->xkb_state, 0, 0, on ? mask : 0, 0, 0, 0);
+    uint32_t locked = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_LOCKED);
+    zwp_virtual_keyboard_v1_modifiers(kb->keyboard, 0, 0, locked, 0);
+    if (kb->display)
+        wl_display_flush(kb->display);
 }

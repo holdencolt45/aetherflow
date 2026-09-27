@@ -172,8 +172,9 @@ fn build_session_role(role: Role, edge: Edge, flatten_mac_accel: bool) -> Result
         Role::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;
-            // KWin (KDE Plasma) does not expose the virtual pointer/keyboard
-            // protocols; fall back to /dev/uinput, which works anywhere.
+            // Hyprland has both protocols. Keep that path. uinput is only
+            // for a compositor that has neither, such as KWin. It cannot
+            // capture, and it cannot warp the pointer to the entry edge.
             if injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
                 injector.set_flatten_mac_accel(flatten_mac_accel);
                 Ok(SessionRole::Client {
@@ -302,7 +303,18 @@ async fn main() -> Result<()> {
                 None => (None, None),
             };
 
-            let server = AetherServer::new(socket_addr, acceptor, name, session_role, clip, external);
+            let (keyboard_layout, layout_fallback) =
+                aetherflow::layout::hello_layouts(matches!(role, Role::Host));
+            let server = AetherServer::new(
+                socket_addr,
+                acceptor,
+                name,
+                session_role,
+                clip,
+                external,
+                keyboard_layout,
+                layout_fallback,
+            );
             info!(
                 "AetherFlow serving on {socket_addr} (role: {role:?}, clipboard: {clipboard}, sync_dir: {:?})",
                 sync_dir
@@ -341,6 +353,7 @@ async fn main() -> Result<()> {
             // Wait for the server's Hello, then reply with ours, so the
             // connection is a clean two-way handshake instead of a dangling
             // TLS socket the server is left waiting to read from.
+            let mut reported_layout = String::new();
             if let Some(msg) = peer_conn.stream.next().await {
                 let envelope = msg?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
@@ -349,8 +362,12 @@ async fn main() -> Result<()> {
                         hello.screen_name, hello.protocol_version, hello.platform
                     );
                     session_role.note_peer_platform(&hello.platform);
+                    reported_layout = hello.keyboard_layout;
                 }
             }
+            let layout = aetherflow::layout::layout_for_client(&reported_layout);
+            session_role.apply_host_layout(&layout);
+            let (our_layout, _) = aetherflow::layout::hello_layouts(matches!(role, Role::Host));
             peer_conn
                 .stream
                 .send(Envelope {
@@ -361,6 +378,7 @@ async fn main() -> Result<()> {
                         height: 0,
                         stream_id: 0,
                         platform: aetherflow_core::local_platform().into(),
+                        keyboard_layout: our_layout,
                     })),
                 })
                 .await?;

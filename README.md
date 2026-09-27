@@ -14,6 +14,13 @@ install -Dm644 packaging/linux/aetherflow-gui.desktop ~/.local/share/application
 
 Do not run it as a systemd system service. A system service has no desktop session, so it cannot see the pointer.
 
+The installer detects the desktop. On Hyprland it copies the current driver. On KDE Plasma it copies the uinput client driver only when `--role client` is passed. KDE cannot be the host. On GNOME and COSMIC it stops and installs nothing. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan. It does not start AetherFlow and does not open a port.
+
+```sh
+cargo build -p aetherflow-install
+./target/debug/aetherflow-install --role client
+```
+
 ## macOS
 
 Build on the Mac, in Terminal (the graphical session), then:
@@ -26,3 +33,16 @@ cargo build --release -p aetherflow-gui
 Drag `packaging/macos/AetherFlow.app` to `/Applications`, open it once, then grant **Accessibility** and **Input Monitoring** to **AetherFlow**. Reopen it. macOS does not show that prompt by itself. Do not grant `target/debug/aetherflow` — that path changes and the grant does nothing.
 
 The command-line `aetherflow` binary is separate. Installing the app does not replace it.
+
+## Goals
+
+The installer is Rust. It must support more than one Linux desktop. On each machine it detects the desktop and installs the driver that desktop can actually run. The user chooses which computer is the host — the one with the keyboard. That choice is not inferred from the desktop or the operating system. A supported machine must be able to be either side.
+
+Desktops in scope:
+
+- **Hyprland.** Current driver: virtual pointer and keyboard, plus a layer-shell edge strip. A screen disappearing must not abort the session (`wl_registry.global_remove` is required).
+- **KDE Plasma.** KWin does not offer those wlroots protocols. A client injects with `/dev/uinput` (`aetherflow-platform-uinput`). That device is relative only, so the pointer is not warped to the entry edge, and NumLock is not locked on it. Capture still needs a KDE path. Do not call uinput “KDE host support.” `kde-host-support` stays unmerged.
+- **GNOME.** No wlroots virtual pointer or layer shell. The driver is the Remote Desktop and Input Capture portals, not the Hyprland protocols.
+- **COSMIC.** Has layer shell. Does not speak the wlroots virtual-pointer protocol, and its portal does not implement Input Capture or Remote Desktop. It needs its own compositor protocols, or uinput for injection. Do not install the Hyprland driver and hope.
+
+macOS and Windows stay first-class hosts and clients. The Linux installer does not assume this machine is Hyprland, and it does not assume the other computer is a Mac.

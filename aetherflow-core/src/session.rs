@@ -53,6 +53,23 @@ impl SessionRole {
             injector.set_host_platform(platform);
         }
     }
+
+    /// Upload the host layout on the client. Empty leaves the keymap that
+    /// was already installed. The host ignores this.
+    pub fn apply_host_layout(&self, layout: &str) -> bool {
+        let layout = layout.trim();
+        if layout.is_empty() {
+            return false;
+        }
+        match self {
+            SessionRole::Client { injector } => {
+                let ok = injector.set_keyboard_layout(layout);
+                info!(layout, ok, "applied host keyboard layout");
+                ok
+            }
+            SessionRole::Host { .. } => false,
+        }
+    }
 }
 
 /// OS name sent in `Hello.platform`: "linux", "macos" or "windows".
@@ -330,6 +347,12 @@ async fn run_host_capture_loop(
                         hid_usage,
                         down: matches!(state, KeyState::Pressed),
                     })),
+                }
+            }
+            CaptureEvent::Scroll { dx, dy } => {
+                debug!("capture: Scroll dx={dx} dy={dy}, sending over network");
+                Envelope {
+                    msg: Some(Msg::Scroll(Scroll { dx, dy })),
                 }
             }
         };

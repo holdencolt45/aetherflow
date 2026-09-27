@@ -55,6 +55,10 @@ pub struct AetherServer {
     role: SessionRole,
     clipboard: Option<Arc<dyn Clipboard>>,
     external: Option<ExternalBridge>,
+    /// Sent in our Hello. Non-empty only when this machine is the host.
+    keyboard_layout: String,
+    /// Used only when this machine is the client and the peer sent nothing.
+    layout_fallback: String,
 }
 
 impl AetherServer {
@@ -65,6 +69,8 @@ impl AetherServer {
         role: SessionRole,
         clipboard: Option<Arc<dyn Clipboard>>,
         external: Option<ExternalBridge>,
+        keyboard_layout: String,
+        layout_fallback: String,
     ) -> Self {
         Self {
             addr,
@@ -73,6 +79,8 @@ impl AetherServer {
             role,
             clipboard,
             external,
+            keyboard_layout,
+            layout_fallback,
         }
     }
 
@@ -104,6 +112,8 @@ impl AetherServer {
             self.role,
             self.clipboard,
             self.external,
+            self.keyboard_layout,
+            self.layout_fallback,
             cancel,
         )
         .await
@@ -121,6 +131,8 @@ impl AetherServer {
         role: SessionRole,
         clipboard: Option<Arc<dyn Clipboard>>,
         external: Option<ExternalBridge>,
+        keyboard_layout: String,
+        layout_fallback: String,
         cancel: CancellationToken,
     ) -> Result<()> {
         use futures::SinkExt;
@@ -139,6 +151,7 @@ impl AetherServer {
                     height: 0,
                     stream_id: 0,
                     platform: crate::session::local_platform().into(),
+                    keyboard_layout,
                 })),
             })
             .await?;
@@ -151,6 +164,19 @@ impl AetherServer {
                     hello.screen_name, hello.protocol_version, hello.platform
                 );
                 role.note_peer_platform(&hello.platform);
+                if matches!(role, SessionRole::Client { .. }) {
+                    let reported = hello.keyboard_layout.trim();
+                    let chosen = if !reported.is_empty() {
+                        reported.to_string()
+                    } else {
+                        layout_fallback
+                    };
+                    if chosen.trim().is_empty() {
+                        info!("host did not report a layout; keeping us");
+                    } else {
+                        role.apply_host_layout(&chosen);
+                    }
+                }
             }
         }
 

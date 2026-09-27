@@ -152,6 +152,12 @@ extern "C" {
     fn aether_keyboard_create(ctx: *mut CtxOpaque) -> *mut KeyboardOpaque;
     fn aether_keyboard_destroy(kb: *mut KeyboardOpaque);
     fn aether_keyboard_key(kb: *mut KeyboardOpaque, time: u32, key: u32, pressed: bool);
+    fn aether_keyboard_set_numlock(kb: *mut KeyboardOpaque, on: bool);
+    fn aether_keyboard_set_layout(
+        kb: *mut KeyboardOpaque,
+        layout: *const i8,
+        variant: *const i8,
+    ) -> bool;
     #[allow(dead_code)]
     fn aether_keyboard_upload_keymap(kb: *mut KeyboardOpaque, data: *const u8, size: u32) -> bool;
 
@@ -256,6 +262,9 @@ struct RawState {
     /// until the handshake says otherwise, which keeps the old behaviour
     /// for peers that predate `Hello.platform`.
     host_flattens: bool,
+    /// Last number-pad choice. A layout upload replaces the XKB state, so
+    /// the lock has to be applied again.
+    numpad: bool,
 }
 unsafe impl Send for RawState {}
 
@@ -507,6 +516,12 @@ impl WaylandInjector {
         } else {
             std::ptr::null_mut()
         };
+        if !keyboard.is_null() {
+            // Install default is on. A machine with no number pad still
+            // types digits from the other computer's pad. The window can
+            // turn this off before the first key.
+            unsafe { aether_keyboard_set_numlock(keyboard, true) };
+        }
 
         let (return_tx, return_rx) = mpsc::unbounded_channel();
         Ok(Self {
@@ -523,10 +538,50 @@ impl WaylandInjector {
                 return_tx,
                 flatten_setting: true,
                 host_flattens: true,
+                numpad: true,
             }),
             return_rx: Mutex::new(Some(return_rx)),
             protocols,
         })
+    }
+
+    /// Turn the number pad on or off for this session. On means keypad
+    /// keys type digits. Off leaves them as navigation keys. Missing
+    /// config means on.
+    pub fn set_numpad(&self, on: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.numpad = on;
+        if !state.keyboard.is_null() {
+            unsafe { aether_keyboard_set_numlock(state.keyboard, on) };
+        }
+    }
+
+    fn upload_layout(&self, layout: &str) -> bool {
+        let (base, variant) = match aetherflow_platform::keyboard_layout::split_owned(layout) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        let Ok(base_c) = std::ffi::CString::new(base) else {
+            return false;
+        };
+        let Ok(variant_c) = std::ffi::CString::new(variant) else {
+            return false;
+        };
+        let state = self.state.lock().unwrap();
+        if state.keyboard.is_null() {
+            return false;
+        }
+        let ok = unsafe {
+            aether_keyboard_set_layout(
+                state.keyboard,
+                base_c.as_ptr(),
+                variant_c.as_ptr(),
+            )
+        };
+        if ok {
+            unsafe { aether_keyboard_set_numlock(state.keyboard, state.numpad) };
+        }
+        ok
     }
 }
 
@@ -557,6 +612,10 @@ impl Drop for WaylandInjector {
 
 #[async_trait]
 impl InputInject for WaylandInjector {
+    fn set_keyboard_layout(&self, layout: &str) -> bool {
+        self.upload_layout(layout)
+    }
+
     async fn move_rel(&self, dx: i32, dy: i32) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.pointer.is_null() {

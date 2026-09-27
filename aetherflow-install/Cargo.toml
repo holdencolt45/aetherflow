@@ -1,0 +1,13 @@
+[package]
+name = "aetherflow-install"
+version = "0.1.0"
+edition = "2021"
+description = "Detect the desktop and install the driver that desktop can run."
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+
+[lib]
+name = "aetherflow_install"
+path = "src/lib.rs"

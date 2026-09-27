@@ -66,6 +66,7 @@ mod tests {
                 height: 1080,
                 stream_id: 0,
                 platform: "macos".into(),
+                keyboard_layout: String::new(),
             })),
         };
 
