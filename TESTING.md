@@ -1,10 +1,12 @@
-# AetherFlow — Install & Testing Instructions (office trip)
+# AetherFlow — Testing Guide
 
-**State of the project as of this build: early M0/M1.** This is NOT yet a
-usable KVM. Read "What actually works" below before testing so expectations
-are set correctly — the goal of tomorrow's session is to validate the network
-handshake cross-platform and see what the Wayland driver reports on real
-Hyprland, not to move a mouse between machines yet.
+**State of the project as of 2026-09-27: M1 + M2 complete on Wayland, plus
+a real macOS driver, a real Windows driver, and a KDE/uinput fallback for
+compositors that don't expose wlroots' virtual-pointer/virtual-keyboard
+protocols (KWin).** Cross-machine mouse/keyboard sharing is expected to
+work end-to-end on Linux↔Linux, and the macOS/Windows drivers are real
+(not stubs), though less exercised in practice than the Wayland/uinput
+path. Read "What actually works" below before testing.
 
 ---
 
@@ -12,74 +14,73 @@ Hyprland, not to move a mouse between machines yet.
 
 | Feature | Status |
 |---|---|
-| TLS 1.3 handshake + certificate pairing (TOFU fingerprint) | ✅ Works, tested Linux↔Linux |
-| `serve` / `connect` / `pair` / `status` CLI | ✅ Works |
-| Hello protocol exchange over the wire | ✅ Works |
-| Wayland: connect + enumerate compositor globals | ✅ Works, tested on KDE/KWin |
-| Wayland: bind virtual-pointer/virtual-keyboard **if compositor supports them** | ✅ Code path works; **needs Hyprland to verify** (KWin doesn't expose these protocols) |
-| Wayland: actually move the mouse / type a key | ⚠️ Requests are sent, but no keymap is uploaded yet — a real compositor will likely reject `key` events. Mouse `motion`/`button`/`scroll` should work if Hyprland exposes the protocol. |
-| Wayland: edge capture (detect cursor hitting screen edge) | ❌ Not implemented (stub, logs a warning) |
-| Wayland: clipboard | ❌ Not implemented (stub) |
-| macOS: anything (CoreGraphics injection/capture/clipboard) | ❌ Not implemented — compiles, but every call just logs a warning and does nothing |
-| Shared folder sync | ❌ Not implemented (only a tested file-hash helper exists) |
-| Cross-machine mouse/keyboard sharing end-to-end | ❌ Not yet possible |
+| TLS 1.3 handshake + certificate pairing (TOFU fingerprint) | ✅ Works, tested Linux↔Linux and Linux↔macOS |
+| `serve` / `connect` / `pair` / `status` CLI, with `--role`, `--edge`, `--clipboard`, `--flatten-mac-accel`, `--sync-dir` | ✅ Works — see `cargo run -p aetherflow -- serve --help` for the current flags |
+| Wayland: connect + enumerate compositor globals | ✅ Works, tested on KDE/KWin and Hyprland |
+| Wayland: virtual-pointer/virtual-keyboard injection | ✅ Works on compositors that expose `zwlr_virtual_pointer_manager_v1` + `zwp_virtual_keyboard_manager_v1` (Hyprland; **not** KWin) |
+| KDE/KWin: input injection via `/dev/uinput` | ✅ Works — automatic fallback when the compositor lacks the wlroots virtual-input protocols; see `aetherflow-platform-uinput` |
+| Wayland: edge capture (layer-shell surface + pointer-constraints lock + relative-pointer motion) | ✅ Works, live-verified end-to-end on Hyprland (see `aetherflow-platform-wayland`'s module doc for the verification details) |
+| Wayland: clipboard (`zwlr_data_control_manager_v1`) | ✅ Works, verified both directions against the system clipboard |
+| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md) |
+| Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
+| Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
+| Multi-monitor edge handling | ✅ Fixed as part of the KDE host-support work (see git log `5def3fa`) |
+| GUI (`aetherflow-gui`) | ✅ Card layout, status pill, KDE theme support |
 
-**Bottom line for tomorrow:** you can test the network layer between the Mac
-and the Omarchy box, and you can see what the Omarchy box's Wayland driver
-detects/does on real Hyprland (which is new information — this was built and
-tested against KWin, not Hyprland). The Mac side of input will not do
-anything yet.
+**Known gaps / not yet done:**
+- Windows and macOS input paths are real but far less battle-tested than
+  the Linux/Wayland + uinput path — treat cross-platform (Mac↔Linux,
+  Windows↔Linux) sessions as "should work, needs more real-world runs,"
+  not "proven."
+- No automated end-to-end (two-process, simulated network) integration
+  test exists yet — all verification of the input-injection/capture path
+  has been manual, against real compositors/OSes.
 
 ---
 
 ## 2. Prerequisites
 
-### Both machines
+### All machines
 - Rust toolchain: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`, then `rustup default stable`
 - `protoc` (Protocol Buffers compiler):
-  - Omarchy/Arch: `sudo pacman -S protobuf`
+  - Arch/Omarchy: `sudo pacman -S protobuf`
   - macOS: `brew install protobuf`
-- This whole `kbm` folder, copied to both machines (USB stick / git / rsync — whatever's easiest)
+- This whole workspace, copied to each machine (git clone/pull — all machines should track the same branch)
 
-### Omarchy (Hyprland) machine additionally
-- `sudo pacman -S base-devel cmake pkgconf wayland wayland-protocols libxkbcommon`
-- Must be logged into an actual Hyprland session (not a TTY) — the driver connects to `$WAYLAND_DISPLAY`
-- Optional sanity check before building: `echo $WAYLAND_DISPLAY` should print something (e.g. `wayland-1`)
+### Linux (Wayland) machine additionally
+- `sudo pacman -S base-devel cmake pkgconf wayland wayland-protocols libxkbcommon` (or your distro's equivalents)
+- Must be logged into a real Wayland session (not a TTY) — the driver connects to `$WAYLAND_DISPLAY`
+- On KWin (KDE Plasma): input injection automatically falls back to `/dev/uinput`; the invoking user generally needs permission to open `/dev/uinput` (e.g. membership in an `input`/`uinput` group, or a udev rule) — see `aetherflow-platform-uinput`
+- On Hyprland/other wlroots compositors: virtual-pointer/virtual-keyboard protocols are used directly, no extra permission needed
 
-### Mac (Apple Silicon) machine additionally
+### macOS machine additionally
 - Xcode Command Line Tools: `xcode-select --install`
-- Nothing else — the macOS driver crate builds fine, it just doesn't do anything real yet
+- After building/installing the app (see README.md), grant **Accessibility** and **Input Monitoring** to it under System Settings → Privacy & Security — required for `CGEventPost`/`CGEventTapCreate` to actually take effect
+
+### Windows machine additionally
+- Visual Studio Build Tools (C++ workload) and the `x86_64-pc-windows-msvc` target — **not** MinGW/GNU, which is known to crash before `main()` with this crate's dependencies
 
 ---
 
 ## 3. Build
 
-On **each** machine, from inside the `kbm` folder:
+On **each** machine, from the workspace root:
 
 ```bash
 cargo build --workspace
 ```
 
-Expected: `Finished` with only warnings (dead-code warnings in the platform
-driver crates are expected and harmless). If it fails to compile, that's a
-real bug — capture the full output.
-
-Also build the examples (needed for step 5):
-
-```bash
-cargo build --workspace --examples
-```
+Expected: `Finished` with only warnings (dead-code warnings in the
+platform-driver crates for the *other* platforms' stub fields are expected
+and harmless — e.g. building on Linux will warn about unused fields in the
+macOS/Windows stub structs). If it fails to compile, that's a real bug —
+capture the full output.
 
 ---
 
-## 4. Test 1 — Network handshake between the two machines
+## 4. Test 1 — Network handshake between two machines
 
-This is the main thing worth validating tomorrow: a real TLS pairing and
-handshake between an actual Mac and an actual Omarchy box, on a real network,
-instead of localhost.
-
-**On the Omarchy machine** (find its LAN IP first with `ip addr` — call it
-`OMARCHY_IP`):
+**On machine A** (find its LAN IP with `ip addr` / `ifconfig` — call it `PEER_IP`):
 
 ```bash
 cargo run -p aetherflow -- status
@@ -87,162 +88,95 @@ cargo run -p aetherflow -- status
 
 Copy the printed fingerprint (64 hex characters).
 
-**On the Mac:**
+**On machine B:**
 
 ```bash
 cargo run -p aetherflow -- status
 ```
 
-Copy the Mac's fingerprint too.
+Copy machine B's fingerprint too.
 
-**Pair the Mac to trust the Omarchy machine** (on the Mac):
-
-```bash
-cargo run -p aetherflow -- pair --name omarchy-box --fingerprint <OMARCHY_FINGERPRINT_FROM_ABOVE>
-```
-
-**Start the server on the Omarchy machine:**
+**Pair machine B to trust machine A** (on machine B):
 
 ```bash
-cargo run -p aetherflow -- serve --addr 0.0.0.0:24800 --name omarchy-box
+cargo run -p aetherflow -- pair --name machine-a --fingerprint <MACHINE_A_FINGERPRINT>
 ```
 
-Leave it running. It should print:
-```
-INFO aetherflow: AetherFlow serving on 0.0.0.0:24800
-INFO aetherflow_core::network: Listening on 0.0.0.0:24800
-```
-
-**Connect from the Mac** (in a new terminal):
+**Start the server on machine A**, choosing which side is the input
+source (`--role host`) vs. sink (`--role client`), and which screen edge
+hands off to the peer:
 
 ```bash
-cargo run -p aetherflow -- connect --host <OMARCHY_IP> --port 24800 --peer omarchy-box
+cargo run -p aetherflow -- serve --addr 0.0.0.0:24800 --name machine-a --role host --edge right
 ```
 
-### Expected success output
+**Connect from machine B** (the input sink, in this example):
 
-Mac side:
-```
-INFO aetherflow: Connecting to omarchy-box at <ip>:24800...
-INFO aetherflow: TLS handshake complete with 'omarchy-box'.
-INFO aetherflow: Peer identified as 'omarchy-box' (protocol v1)
-INFO aetherflow: Connected and paired with 'omarchy-box'.
-```
-
-Omarchy side (in the `serve` terminal):
-```
-INFO aetherflow_core::network: New connection from <mac-ip>:<port>
-INFO aetherflow_core::network: TLS handshake complete
-INFO aetherflow_core::network: Peer identified as 'client' (protocol v1)
+```bash
+cargo run -p aetherflow -- connect --host <PEER_IP> --port 24800 --peer machine-a --role client
 ```
 
 ### If it fails
 
-- **Connection refused / timeout**: check firewall on the Omarchy box allows
-  port 24800 (`sudo ufw allow 24800/tcp` or equivalent), and that both
-  machines are actually on the same network/VLAN.
-- **Fingerprint mismatch error**: you pasted the wrong fingerprint, or the
-  Omarchy machine's identity was regenerated (deleting
-  `~/.local/share/aetherflow/` on Linux or
-  `~/Library/Application Support/aetherflow/` on macOS wipes and regenerates
-  it — don't do this between `status` and `pair`).
-- **Note**: the current `connect` command doesn't check the peer's hostname
-  against anything DNS-related, so it's fine that `--host` is a bare IP.
+- **Connection refused / timeout**: check the firewall on machine A allows
+  the port (`sudo ufw allow 24800/tcp` or equivalent), and that both
+  machines are on the same network/VLAN.
+- **Fingerprint mismatch error**: wrong fingerprint pasted, or the peer's
+  identity was regenerated (deleting `~/.local/share/aetherflow/` on
+  Linux, or `~/Library/Application Support/aetherflow/` on macOS, wipes
+  and regenerates it — don't do this between `status` and `pair`).
+- Run `cargo run -p aetherflow -- serve --help` / `connect --help` for the
+  full current flag list (`--clipboard`, `--flatten-mac-accel`,
+  `--sync-dir`, etc.) — this doc only shows the minimum to get a session up.
 
 ---
 
-## 5. Test 2 — Wayland protocol probe on real Hyprland
+## 5. Test 2 — Wayland driver smoke tests
 
-This is the interesting new data point: what does Hyprland actually expose,
-compared to the KWin session this was developed against.
-
-**On the Omarchy machine, inside a real Hyprland session:**
-
-```bash
-cargo run -p aetherflow-platform-wayland --example list_globals
-```
-
-This dumps every Wayland global the compositor advertises. Save the full
-output (`... > hyprland-globals.txt`) — worth bringing back for the record.
-
-Then run the actual driver smoke test:
+From `aetherflow-platform-wayland`, inside a real Wayland session:
 
 ```bash
 RUST_LOG=info cargo run -p aetherflow-platform-wayland --example smoke_inject
 ```
 
-### What to look for
+Other examples worth running for deeper checks: `capture_live` (exercises
+real edge capture + pointer lock against your live session), `click_test`,
+and `monitor_smoke` (multi-monitor layout detection). See
+`aetherflow-platform-wayland/examples/`.
 
-```
-Available protocols on this compositor: AvailableProtocols {
-    virtual_pointer: ...,
-    virtual_keyboard: ...,
-    layer_shell: ...,
-    pointer_constraints: ...,
-    relative_pointer: ...,
-    data_control: ...,
-}
-```
-
-- If `virtual_pointer: true` and `virtual_keyboard: true` — that's the
-  important confirmation that Hyprland supports what this project needs (KWin
-  did not). This is genuinely new information from testing on real hardware.
-- The example then sends a few mouse/keyboard commands. **Nothing on screen
-  is expected to move** — even if `virtual_pointer` is `true`, the compositor
-  requires the pointer to be moved via `motion` deltas that accumulate against
-  its internal cursor state, and no other app is watching for it in a way
-  that's visually obvious in a 200ms window. What matters is whether the log
-  shows `WARN ... no backing protocol object` (protocol unavailable, expected
-  and fine) versus no warning at all (protocol was there and the request was
-  sent without erroring — also fine, that's success for this stage).
-- If the process panics or the connection errors out, that's a real bug —
-  capture the full output including `RUST_LOG=debug` if needed.
+- On KWin, expect the driver to report the wlroots virtual-input protocols
+  as unavailable and fall back to uinput when actually running a session
+  via the `aetherflow` CLI (the Wayland examples themselves only exercise
+  the Wayland protocol path, not the uinput fallback).
+- On Hyprland, expect `virtual_pointer`/`virtual_keyboard`/`layer_shell`/
+  `pointer_constraints`/`relative_pointer`/`data_control` all `true`.
+- A panic or connection error is a real bug — capture full output,
+  `RUST_LOG=debug` if needed.
 
 ---
 
-## 6. Test 3 — Unit test suite on both machines
-
-Quick sanity check that nothing platform-specific broke:
+## 6. Test 3 — Unit test suite
 
 ```bash
 cargo test --workspace
 ```
 
-Expected: all tests pass (currently 4 real tests total: codec round-trip,
-codec truncation handling, cert generation/reload, file hashing). Should be
-identical on both machines since none of these tests touch platform-specific
-code yet.
+Expected: all tests pass. Current counts by crate: `aetherflow` (2),
+`aetherflow-core` (3), `aetherflow-platform` (3), `aetherflow-sync` (3),
+`aetherflow-platform-wayland` (5) — the platform-specific macOS/Windows/
+uinput crates have no unit tests yet (their real behavior can only be
+verified on real hardware/compositors, per §4/§5).
 
 ---
 
-## 7. What NOT to expect
+## 7. What to bring back / report
 
-- Do not expect the mouse or keyboard to actually cross between the two
-  machines — that requires M2 (edge capture) which isn't built yet.
-- Do not expect clipboard sync — not built.
-- Do not expect anything to happen on the Mac side beyond the network
-  handshake — the macOS input driver is an unimplemented stub.
-- Do not test the packaging files (`packaging/arch/PKGBUILD`, Homebrew
-  formula, etc.) yet — they reference a `v0.1.0` GitHub release that doesn't
-  exist. They're written for when there's something to release.
-
----
-
-## 8. What to bring back / report
-
-For each machine, please capture:
+For each machine tested, capture:
 
 1. `cargo build --workspace` output (pass/fail, full text if it fails)
 2. `cargo test --workspace` output
 3. The network handshake test (§4) — success or the exact error
-4. `list_globals` full output from the Hyprland machine (§5) — this is the
-   most valuable single piece of data, it tells us exactly which Wayland
-   protocols we can rely on
-5. `smoke_inject` output from the Hyprland machine
+4. Wayland smoke-test output (§5) if applicable
+5. Whether real end-to-end mouse/keyboard crossing worked, and on which
+   compositor/OS pairing
 6. Any panics or crashes, with the full terminal output
-
-This will directly decide what M1 (Wayland) and M2 (capture) look like next:
-if Hyprland confirms `virtual_pointer`/`virtual_keyboard`/`layer_shell`, the
-plan in `AETHERFLOW_GUIDE.md` proceeds as written; if something's missing or
-behaves differently, the guide gets updated to match reality before more code
-is written against assumptions.
