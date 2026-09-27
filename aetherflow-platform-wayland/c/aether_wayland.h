@@ -19,6 +19,11 @@ struct AetherWaylandCtx {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct zwlr_data_control_manager_v1 *data_control_mgr;
+    /* Standardized successor to zwlr_data_control_manager_v1 (same wire
+     * protocol, renamed interfaces) -- newer compositors (e.g. KWin 6.1+)
+     * advertise only this one, not the wlr original. See clipboard.c's
+     * dc_ops abstraction for how callers use whichever is bound. */
+    struct ext_data_control_manager_v1 *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
 
@@ -194,7 +199,8 @@ int aether_wayland_dispatch(AetherWaylandCtx *ctx);
 // in a loop that needs to observe an external stop flag.
 int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms);
 
-// Clipboard (zwlr_data_control_manager_v1)
+// Clipboard (zwlr_data_control_manager_v1 or ext_data_control_manager_v1,
+// whichever the compositor advertised -- see clipboard.c's dc_ops)
 typedef void (*aether_clipboard_callback)(const char *mime, void *user_data);
 
 struct aether_clipboard;

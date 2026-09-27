@@ -52,6 +52,7 @@ fn main() {
     let (_ls_h, ls_c) = generate_protocol(scanner, &protocol_dir.join("layer-shell.xml"), &out_dir, "ls");
     let (_pc_h, pc_c) = generate_protocol(scanner, &protocol_dir.join("pointer-constraints.xml"), &out_dir, "pc");
     let (_dc_h, dc_c) = generate_protocol(scanner, &protocol_dir.join("data-control.xml"), &out_dir, "dc");
+    let (_edc_h, edc_c) = generate_protocol(scanner, &protocol_dir.join("ext-data-control-v1.xml"), &out_dir, "edc");
     let (_rp_h, rp_c) = generate_protocol(scanner, &protocol_dir.join("relative-pointer.xml"), &out_dir, "rp");
     let (_xo_h, xo_c) = generate_protocol(scanner, &protocol_dir.join("xdg-output.xml"), &out_dir, "xo");
     let xdg_xml = PathBuf::from(&wayland_protocols_dir).join("stable/xdg-shell/xdg-shell.xml");
@@ -72,6 +73,7 @@ fn main() {
         .file(&ls_c)
         .file(&pc_c)
         .file(&dc_c)
+        .file(&edc_c)
         .file(&rp_c)
         .file(&xo_c)
         .file(&xdg_c);
@@ -115,6 +117,7 @@ fn main() {
     println!("cargo:rerun-if-changed=c/protocol/layer-shell.xml");
     println!("cargo:rerun-if-changed=c/protocol/pointer-constraints.xml");
     println!("cargo:rerun-if-changed=c/protocol/data-control.xml");
+    println!("cargo:rerun-if-changed=c/protocol/ext-data-control-v1.xml");
     println!("cargo:rerun-if-changed=c/protocol/relative-pointer.xml");
     println!("cargo:rerun-if-changed=c/protocol/xdg-output.xml");
 }

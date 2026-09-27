@@ -938,6 +938,49 @@ mod capture {
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
 
+    /// Synthesize one BTN_LEFT click via a throwaway `/dev/uinput` device,
+    /// fired at most once per process. See the call site in
+    /// `edge_capture_trampoline` for why this exists and why it has to run
+    /// exactly there. A brand-new uinput device needs REL_X/REL_Y declared
+    /// alongside the button or libinput may not classify it as a pointer
+    /// and could ignore the click.
+    #[cfg(target_os = "linux")]
+    fn prime_pointer_activation_once() {
+        use std::sync::Once;
+        static PRIMED: Once = Once::new();
+        PRIMED.call_once(|| {
+            if let Err(e) = try_prime_pointer_activation() {
+                warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_prime_pointer_activation() -> anyhow::Result<()> {
+        use evdev::uinput::VirtualDeviceBuilder;
+        use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
+
+        let mut buttons = AttributeSet::<Key>::new();
+        buttons.insert(Key::new(0x110)); // BTN_LEFT
+        let mut axes = AttributeSet::<RelativeAxisType>::new();
+        axes.insert(RelativeAxisType::REL_X);
+        axes.insert(RelativeAxisType::REL_Y);
+
+        let mut device = VirtualDeviceBuilder::new()?
+            .name("AetherFlow pointer-lock activation primer")
+            .with_keys(&buttons)?
+            .with_relative_axes(&axes)?
+            .build()?;
+
+        device.emit(&[InputEvent::new(EventType::KEY, 0x110, 1)])?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        device.emit(&[InputEvent::new(EventType::KEY, 0x110, 0)])?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn prime_pointer_activation_once() {}
+
     extern "C" fn edge_capture_trampoline(entered: bool, edge: i32, user_data: *mut c_void) {
         // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
         // in WaylandCapture::start, valid for the capture's lifetime (freed in
@@ -962,6 +1005,29 @@ mod capture {
         // specific one that actually fired, not a shared instance.
         let ec = cb_ctx.ecs.get(edge as usize).copied().unwrap_or(std::ptr::null_mut());
         let event = if entered {
+            // KWin (unlike Hyprland) was observed to never actually confirm
+            // zwp_locked_pointer_v1's 'locked' event -- and so never really
+            // freeze the cursor -- until this capture surface has received
+            // one genuine pointer click; per wlr-layer-shell's spec,
+            // on-demand keyboard focus is only granted "when the user
+            // clicks", and KWin apparently gates the pointer lock on that
+            // same click-driven activation. Live-captured logs showed every
+            // crossing losing the race against real motion until the user
+            // happened to click once, after which locks landed immediately
+            // on every later crossing. This has to fire here (real Enter),
+            // not any earlier -- it's the only point where the real cursor
+            // is confirmed to already be sitting on our own surface, so the
+            // synthetic click can't land on some other window instead.
+            // Only needed on compositors that lack the wlroots
+            // virtual-pointer protocol (the same KWin-shaped case that
+            // already needs the uinput injection fallback) -- Hyprland
+            // grants the lock without this. Primed once; once granted, KWin
+            // appears to keep the surface activated for the rest of the
+            // session.
+            if unsafe { !aether_wayland_has_virtual_pointer(cb_ctx.ctx) } {
+                prime_pointer_activation_once();
+            }
+
             // Re-lock the real cursor and start streaming relative motion.
             let lock_ok = unsafe {
                 aether_edge_capture_lock_pointer(

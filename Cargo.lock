@@ -159,6 +159,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cc",
+ "evdev",
  "futures",
  "tokio",
  "tokio-stream",

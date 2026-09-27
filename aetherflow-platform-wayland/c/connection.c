@@ -15,6 +15,7 @@
 #include "protocol-ls-client.h"
 #include "protocol-pc-client.h"
 #include "protocol-dc-client.h"
+#include "protocol-edc-client.h"
 #include "protocol-rp-client.h"
 #include "protocol-xo-client.h"
 
@@ -178,6 +179,9 @@ static void registry_global(void *data, struct wl_registry *registry,
     } else if (strcmp(interface, "zwlr_data_control_manager_v1") == 0 && version >= 1) {
         ctx->data_control_mgr = wl_registry_bind(registry, name,
             &zwlr_data_control_manager_v1_interface, 1);
+    } else if (strcmp(interface, "ext_data_control_manager_v1") == 0 && version >= 1) {
+        ctx->ext_data_control_mgr = wl_registry_bind(registry, name,
+            &ext_data_control_manager_v1_interface, 1);
     } else if (strcmp(interface, "zwp_relative_pointer_manager_v1") == 0 && version >= 1) {
         ctx->relative_pointer_mgr = wl_registry_bind(registry, name,
             &zwp_relative_pointer_manager_v1_interface, 1);
@@ -311,7 +315,7 @@ bool aether_wayland_has_pointer_constraints(const AetherWaylandCtx *ctx)
 
 bool aether_wayland_has_data_control(const AetherWaylandCtx *ctx)
 {
-    return ctx && ctx->data_control_mgr != NULL;
+    return ctx && (ctx->data_control_mgr != NULL || ctx->ext_data_control_mgr != NULL);
 }
 
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx *ctx)
