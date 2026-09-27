@@ -938,21 +938,26 @@ mod capture {
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
 
-    /// Synthesize one BTN_LEFT click via a throwaway `/dev/uinput` device,
-    /// fired at most once per process. See the call site in
-    /// `edge_capture_trampoline` for why this exists and why it has to run
-    /// exactly there. A brand-new uinput device needs REL_X/REL_Y declared
-    /// alongside the button or libinput may not classify it as a pointer
-    /// and could ignore the click.
+    /// Synthesize one BTN_LEFT click via a throwaway `/dev/uinput` device.
+    /// See the call site in `edge_capture_trampoline` for why this exists
+    /// and why it has to run exactly there. A brand-new uinput device needs
+    /// REL_X/REL_Y declared alongside the button or libinput may not
+    /// classify it as a pointer and could ignore the click.
+    ///
+    /// Originally fired at most once per process (`std::sync::Once`), on
+    /// the theory that KWin keeps a surface activated for the rest of the
+    /// session once it's seen one real click. Live testing falsified that:
+    /// rapid Enter/Leave cycles (tapping the edge repeatedly, which is
+    /// exactly what overshooting the capture strip during ordinary mouse
+    /// motion produces) showed most later Enters still landing with
+    /// `lock_active=0` -- KWin's per-surface activation apparently doesn't
+    /// survive every Leave, so re-priming needs to happen on every Enter
+    /// where the lock isn't already confirmed, not just the first ever.
     #[cfg(target_os = "linux")]
-    fn prime_pointer_activation_once() {
-        use std::sync::Once;
-        static PRIMED: Once = Once::new();
-        PRIMED.call_once(|| {
-            if let Err(e) = try_prime_pointer_activation() {
-                warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
-            }
-        });
+    fn prime_pointer_activation() {
+        if let Err(e) = try_prime_pointer_activation() {
+            warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -979,7 +984,7 @@ mod capture {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn prime_pointer_activation_once() {}
+    fn prime_pointer_activation() {}
 
     extern "C" fn edge_capture_trampoline(entered: bool, edge: i32, user_data: *mut c_void) {
         // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
@@ -1021,11 +1026,13 @@ mod capture {
             // Only needed on compositors that lack the wlroots
             // virtual-pointer protocol (the same KWin-shaped case that
             // already needs the uinput injection fallback) -- Hyprland
-            // grants the lock without this. Primed once; once granted, KWin
-            // appears to keep the surface activated for the rest of the
-            // session.
+            // grants the lock without this. Re-primed on every real Enter,
+            // not just the first one ever: KWin's per-surface activation
+            // does not reliably survive a Leave, so tapping the edge
+            // repeatedly (ordinary overshoot during real mouse motion)
+            // needs a fresh click each time, not just once per process.
             if unsafe { !aether_wayland_has_virtual_pointer(cb_ctx.ctx) } {
-                prime_pointer_activation_once();
+                prime_pointer_activation();
             }
 
             // Re-lock the real cursor and start streaming relative motion.
