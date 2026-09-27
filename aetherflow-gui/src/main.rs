@@ -378,8 +378,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([540.0, 780.0])
-            .with_min_inner_size([460.0, 480.0])
+            .with_inner_size([700.0, 780.0])
+            .with_min_inner_size([620.0, 480.0])
             .with_title("AetherFlow"),
         ..Default::default()
     };
