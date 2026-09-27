@@ -252,9 +252,30 @@ fn build_session_role(
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
 
     match role {
-        MachineRole::Host => Ok(SessionRole::Host {
-            capture: Arc::new(WaylandCapture::with_edge(edge)),
-        }),
+        MachineRole::Host => {
+            // Probe compositor capabilities the same way the Client branch
+            // below already does. Hyprland/wlroots compositors expose
+            // layer-shell + pointer-constraints, which is what real edge
+            // capture + pointer lock needs; KWin (KDE Plasma) does not, so
+            // fall back to the freedesktop InputCapture portal instead
+            // (see aetherflow-platform-portal).
+            let can_use_wayland_capture = WaylandInjector::connect()
+                .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
+                .unwrap_or(false);
+            if can_use_wayland_capture {
+                Ok(SessionRole::Host {
+                    capture: Arc::new(WaylandCapture::with_edge(edge)),
+                })
+            } else {
+                tracing::warn!(
+                    "compositor lacks layer-shell/pointer-constraints protocols; \
+                     capturing via the freedesktop InputCapture portal"
+                );
+                Ok(SessionRole::Host {
+                    capture: Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge)),
+                })
+            }
+        }
         MachineRole::Client => {
             let injector = WaylandInjector::connect()
                 .context("failed to connect to the local Wayland compositor")?;

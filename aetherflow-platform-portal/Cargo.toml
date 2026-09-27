@@ -1,0 +1,22 @@
+[package]
+name = "aetherflow-platform-portal"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aetherflow-platform = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+ashpd = { version = "0.13", default-features = false, features = ["input_capture", "tokio"] }
+reis = { version = "0.7", features = ["tokio"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "capture_probe"
+path = "examples/capture_probe.rs"
