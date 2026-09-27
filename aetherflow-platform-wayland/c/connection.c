@@ -145,6 +145,21 @@ static void
 handle_xdg_output_description(void *data, struct zxdg_output_v1 *xo, const char *description)
 { (void)data; (void)xo; (void)description; }
 
+static const struct zxdg_output_v1_listener xdg_output_listener;
+
+/* Request logical geometry for one output, once. No-op until the xdg
+ * output manager is bound (connect()'s second pass catches those). */
+static void
+attach_xdg_output(struct AetherWaylandCtx *ctx, struct AetherOutputEntry *entry)
+{
+    if (!ctx->xdg_output_mgr || entry->xdg_output) return;
+    entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(
+        ctx->xdg_output_mgr, entry->output);
+    if (entry->xdg_output) {
+        zxdg_output_v1_add_listener(entry->xdg_output, &xdg_output_listener, entry);
+    }
+}
+
 static const struct zxdg_output_v1_listener xdg_output_listener = {
     .logical_position = handle_xdg_output_logical_position,
     .logical_size = handle_xdg_output_logical_size,
@@ -202,6 +217,10 @@ static void registry_global(void *data, struct wl_registry *registry,
             entry->global_name = name;
             entry->output = output;
             wl_output_add_listener(output, &output_listener, entry);
+            /* A monitor plugged in after connect() needs its logical
+             * geometry too; aether_wayland_connect()'s second pass only
+             * covers outputs that existed at startup. */
+            attach_xdg_output(ctx, entry);
         }
     }
 }
@@ -265,13 +284,7 @@ AetherWaylandCtx* aether_wayland_connect(void)
      * in the registry stream, including after some wl_outputs. */
     if (ctx->xdg_output_mgr) {
         for (int i = 0; i < ctx->output_count; i++) {
-            struct AetherOutputEntry *entry = ctx->outputs[i];
-            entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(
-                ctx->xdg_output_mgr, entry->output);
-            if (entry->xdg_output) {
-                zxdg_output_v1_add_listener(entry->xdg_output,
-                    &xdg_output_listener, entry);
-            }
+            attach_xdg_output(ctx, ctx->outputs[i]);
         }
         /* Second roundtrip: receive logical_position/logical_size/name/done
          * for every xdg_output we just requested. */
