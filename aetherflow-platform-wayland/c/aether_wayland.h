@@ -89,6 +89,12 @@ AetherVirtualKeyboard* aether_keyboard_create(AetherWaylandCtx* ctx);
 void aether_keyboard_destroy(AetherVirtualKeyboard* kb);
 void aether_keyboard_key(AetherVirtualKeyboard* kb, uint32_t time, uint32_t key, bool pressed);
 
+// Force this keyboard's Num Lock / Caps Lock state, overriding whatever it
+// picked up from key() presses forwarded so far this session. Called once
+// when a session hands control to this machine, with the real host
+// keyboard's current state -- see the doc comment in virtual_keyboard.c.
+void aether_keyboard_set_locked_modifiers(AetherVirtualKeyboard* kb, bool num_lock, bool caps_lock);
+
 // Keymap (to be implemented)
 bool aether_keyboard_upload_keymap(AetherVirtualKeyboard* kb, const uint8_t* data, uint32_t size);
 
@@ -108,6 +114,10 @@ enum aether_edge {
 typedef void (*aether_edge_capture_callback)(bool entered, int edge, void *user_data);
 typedef void (*aether_button_callback)(uint32_t button, bool pressed, void *user_data);
 typedef void (*aether_key_callback)(uint32_t key, bool pressed, void *user_data);
+// `num_lock`/`caps_lock` are the real keyboard's current locked state,
+// decoded from the standard "evdev" XKB rules' Mod2/Lock bits -- see
+// handle_keyboard_modifiers() in edge_capture.c.
+typedef void (*aether_modifiers_callback)(bool num_lock, bool caps_lock, void *user_data);
 
 struct edge_capture;
 struct edge_capture *aether_edge_capture_create(void);

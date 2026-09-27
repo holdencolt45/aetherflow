@@ -66,6 +66,12 @@ pub enum CaptureEvent {
     /// driver converts HID -> native on the way in. Never a raw
     /// platform-specific code.
     Key { hid_usage: u32, state: KeyState },
+    /// The host's real Num Lock / Caps Lock state, whenever it's known
+    /// (typically once, right as capture begins) -- lets the controlled
+    /// machine's injector match it instead of starting from a fresh
+    /// virtual keyboard's default unlocked state. See
+    /// `InputInject::set_locked_modifiers`.
+    Modifiers { num_lock: bool, caps_lock: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +117,16 @@ pub trait InputInject: Send + Sync {
     /// from the handshake. Lets a driver adapt to the source's pointer
     /// feel. Default is a no-op.
     fn set_host_platform(&self, _platform: &str) {}
+    /// Forces this machine's Num Lock / Caps Lock state to match the real
+    /// host keyboard's current state. Called once per session, when
+    /// control first hands over to this machine -- without it, a fresh
+    /// virtual keyboard's lock-modifier state depends on how many toggle
+    /// keypresses happened to be forwarded during the session, not on the
+    /// host's actual state, so the numpad can silently send navigation
+    /// keys instead of digits. Default is a no-op for injectors that don't
+    /// track their own separate modifier state (e.g. `/dev/uinput`, where
+    /// the kernel already keeps every device's LEDs in sync).
+    fn set_locked_modifiers(&self, _num_lock: bool, _caps_lock: bool) {}
 }
 
 /// Captures local input at the screen edges (used when this machine is the

@@ -57,6 +57,11 @@ message MouseButton { uint32 button = 1; bool down = 2; }
 message Scroll { int32 dx = 1; int32 dy = 2; }
 
 message Key { uint32 hid_usage = 1; bool down = 2; }
+// Host -> client: the host's real Num Lock (bit 0) / Caps Lock (bit 1)
+// state, sent once as control hands over to the client. Lets the client's
+// injector match the host's actual lock-key state instead of guessing it
+// from toggle keys forwarded so far this session (a fresh virtual
+// keyboard otherwise starts both unlocked, regardless of the host).
 message ModifierState { uint32 mask = 1; }
 
 message ClipboardOffer { bytes hash = 1; repeated string mimes = 2; }

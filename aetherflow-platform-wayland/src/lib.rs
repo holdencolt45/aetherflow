@@ -152,6 +152,7 @@ extern "C" {
     fn aether_keyboard_create(ctx: *mut CtxOpaque) -> *mut KeyboardOpaque;
     fn aether_keyboard_destroy(kb: *mut KeyboardOpaque);
     fn aether_keyboard_key(kb: *mut KeyboardOpaque, time: u32, key: u32, pressed: bool);
+    fn aether_keyboard_set_locked_modifiers(kb: *mut KeyboardOpaque, num_lock: bool, caps_lock: bool);
     #[allow(dead_code)]
     fn aether_keyboard_upload_keymap(kb: *mut KeyboardOpaque, data: *const u8, size: u32) -> bool;
 
@@ -176,6 +177,12 @@ extern "C" {
         ec: *mut EdgeCaptureOpaque,
         ctx: *mut CtxOpaque,
         callback: extern "C" fn(u32, bool, *mut c_void),
+        user_data: *mut c_void,
+    );
+    fn aether_edge_capture_watch_modifiers(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        callback: extern "C" fn(bool, bool, *mut c_void),
         user_data: *mut c_void,
     );
     // NOTE: aether_wayland_dispatch() (blocking variant) exists in the C API
@@ -665,6 +672,14 @@ impl InputInject for WaylandInjector {
         info!(platform, flattens, "host platform noted for motion handling");
     }
 
+    fn set_locked_modifiers(&self, num_lock: bool, caps_lock: bool) {
+        let state = self.state.lock().unwrap();
+        if state.keyboard.is_null() {
+            return;
+        }
+        unsafe { aether_keyboard_set_locked_modifiers(state.keyboard, num_lock, caps_lock) };
+    }
+
     async fn enter_at(&self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.pointer.is_null() || state.ctx.is_null() {
@@ -1029,6 +1044,12 @@ mod capture {
         }
     }
 
+    extern "C" fn modifiers_capture_trampoline(num_lock: bool, caps_lock: bool, user_data: *mut c_void) {
+        // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+        let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+        let _ = cb_ctx.tx.send(CaptureEvent::Modifiers { num_lock, caps_lock });
+    }
+
     // ========================================================================
     // Capture Callback Context (updated with virtual-desktop-layout)
     // ========================================================================
@@ -1261,6 +1282,7 @@ mod capture {
                     unsafe {
                         aether_edge_capture_watch_button(ec, button_capture_trampoline, cb_ctx_ptr);
                         aether_edge_capture_watch_key(ec, ctx, key_capture_trampoline, cb_ctx_ptr);
+                        aether_edge_capture_watch_modifiers(ec, ctx, modifiers_capture_trampoline, cb_ctx_ptr);
                     }
                 }
 

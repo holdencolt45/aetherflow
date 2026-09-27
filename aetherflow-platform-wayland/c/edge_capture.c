@@ -104,6 +104,8 @@ struct edge_capture {
     struct wl_keyboard *keyboard;
     aether_key_callback key_callback;
     void *key_user_data;
+    aether_modifiers_callback modifiers_callback;
+    void *modifiers_user_data;
 
     /* User data cookie */
     void *user_data;
@@ -556,8 +558,18 @@ static void
 handle_keyboard_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
     uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group)
 {
-    (void)data; (void)kb; (void)serial;
-    (void)mods_depressed; (void)mods_latched; (void)mods_locked; (void)group;
+    (void)kb; (void)serial; (void)mods_depressed; (void)mods_latched; (void)group;
+    struct edge_capture *ec = data;
+    if (!ec || !ec->modifiers_callback) return;
+    /* Standard "evdev" XKB rules (the default on every tested compositor,
+     * and what aether_keyboard_create()'s uploaded keymap also uses) fix
+     * Lock (Caps) at bit 1 and Mod2 (Num) at bit 4 -- decode here, once,
+     * so the wire format carries a named NumLock/CapsLock pair rather
+     * than a raw xkb mask the receiving side would have no way to
+     * interpret without assuming the same keymap. */
+    bool caps = (mods_locked & (1u << 1)) != 0;
+    bool num = (mods_locked & (1u << 4)) != 0;
+    ec->modifiers_callback(num, caps, ec->modifiers_user_data);
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -580,6 +592,20 @@ aether_edge_capture_watch_key(struct edge_capture *ec, AetherWaylandCtx *ctx,
     }
     ec->key_callback = callback;
     ec->key_user_data = user_data;
+}
+
+void
+aether_edge_capture_watch_modifiers(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    aether_modifiers_callback callback, void *user_data)
+{
+    if (!ec || !ctx || !ctx->seat) return;
+    if (!ec->keyboard) {
+        ec->keyboard = wl_seat_get_keyboard(ctx->seat);
+        if (!ec->keyboard) return;
+        wl_keyboard_add_listener(ec->keyboard, &keyboard_listener, ec);
+    }
+    ec->modifiers_callback = callback;
+    ec->modifiers_user_data = user_data;
 }
 
 /* ——————————————————————————————————————————————————————— */
