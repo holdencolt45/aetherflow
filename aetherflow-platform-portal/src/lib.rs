@@ -307,6 +307,7 @@ impl InputCapture for PortalCapture {
             let mut captured = false;
             let mut activation_id: Option<u32> = None;
             let mut active_zone = edge_zones[0];
+            let mut unmapped_keys_logged = std::collections::HashSet::new();
 
             rt.block_on(async move {
                 // Built here, not passed in: reis's EIS event stream holds
@@ -372,13 +373,15 @@ impl InputCapture for PortalCapture {
                                     });
                                 }
                                 EiEvent::KeyboardKey(k) if captured => {
+                                    let pressed = matches!(k.state, reis::ei::keyboard::KeyState::Press);
                                     if let Some(hid_usage) = aetherflow_platform::keycodes::evdev_to_hid(k.key) {
-                                        let state = if matches!(k.state, reis::ei::keyboard::KeyState::Press) {
-                                            KeyState::Pressed
-                                        } else {
-                                            KeyState::Released
-                                        };
+                                        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
                                         let _ = tx.send(CaptureEvent::Key { hid_usage, state });
+                                    } else if pressed && unmapped_keys_logged.insert(k.key) {
+                                        warn!(
+                                            evdev_key = k.key,
+                                            "key has no HID mapping in aetherflow_platform::keycodes; not forwarded"
+                                        );
                                     }
                                 }
                                 EiEvent::ScrollDelta(s) if captured => {

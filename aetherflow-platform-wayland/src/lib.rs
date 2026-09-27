@@ -947,6 +947,9 @@ mod capture {
         /// Fractional scroll pixels not yet sent (the wire carries whole
         /// pixels; touchpads report fractions).
         scroll_remainder: (f64, f64),
+        /// evdev keys already reported as unmappable, so each is warned
+        /// about once rather than on every press.
+        unmapped_keys_logged: std::collections::HashSet<u32>,
     }
 
     impl Default for CaptureState {
@@ -960,6 +963,7 @@ mod capture {
                 swallow_clicks: 0,
                 swallow_until: None,
                 scroll_remainder: (0.0, 0.0),
+                unmapped_keys_logged: Default::default(),
             }
         }
     }
@@ -1236,7 +1240,7 @@ mod capture {
         let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
 
         // Only forward key events if captured.
-        let cap_state = cb_ctx.state.lock().unwrap();
+        let mut cap_state = cb_ctx.state.lock().unwrap();
         if !cap_state.entered {
             return; // Not captured — ignore key events.
         }
@@ -1244,9 +1248,18 @@ mod capture {
         // The C layer hands us a raw Linux evdev KEY_* code straight from the
         // compositor -- convert to the canonical HID usage ID here (once,
         // centrally) rather than pushing evdev numbers onto the wire.
-        if let Some(hid_usage) = aetherflow_platform::keycodes::evdev_to_hid(evdev_key) {
-            let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-            let _ = cb_ctx.tx.send(CaptureEvent::Key { hid_usage, state });
+        match aetherflow_platform::keycodes::evdev_to_hid(evdev_key) {
+            Some(hid_usage) => {
+                let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+                let _ = cb_ctx.tx.send(CaptureEvent::Key { hid_usage, state });
+            }
+            None if pressed && cap_state.unmapped_keys_logged.insert(evdev_key) => {
+                warn!(
+                    evdev_key,
+                    "key has no HID mapping in aetherflow_platform::keycodes; not forwarded"
+                );
+            }
+            None => {}
         }
     }
 
