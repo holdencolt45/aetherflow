@@ -19,6 +19,12 @@ struct AetherWaylandCtx {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct zwlr_data_control_manager_v1 *data_control_mgr;
+    // ext_data_control_manager_v1: the standardized successor KWin actually
+    // implements (it never implemented the zwlr_ one above). Kept as a
+    // separate field/opaque pointer rather than unifying with
+    // data_control_mgr -- see clipboard.c's AETHER_DC_EXT half for why
+    // this needs its own compiled variant, not just a cast.
+    void *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
 
@@ -45,6 +51,7 @@ bool aether_wayland_has_virtual_keyboard(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_layer_shell(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_pointer_constraints(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_data_control(const AetherWaylandCtx* ctx);
+bool aether_wayland_has_ext_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx* ctx);
 
@@ -199,7 +206,9 @@ int aether_wayland_dispatch(AetherWaylandCtx *ctx);
 // in a loop that needs to observe an external stop flag.
 int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms);
 
-// Clipboard (zwlr_data_control_manager_v1)
+// Clipboard (ext_data_control_manager_v1, or zwlr_data_control_manager_v1
+// on compositors that only implement the older wlr protocol -- picked at
+// runtime in clipboard_dispatch.c)
 typedef void (*aether_clipboard_callback)(const char *mime, void *user_data);
 
 struct aether_clipboard;

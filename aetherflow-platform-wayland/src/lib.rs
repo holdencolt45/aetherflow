@@ -1535,7 +1535,7 @@ impl WaylandClipboard {
             }
             let cb = unsafe { aether_clipboard_create(ctx) };
             if cb.is_null() {
-                warn!("WaylandClipboard thread: failed to create clipboard (missing zwlr_data_control_manager_v1?)");
+                warn!("WaylandClipboard thread: failed to create clipboard (compositor advertises neither ext_data_control_manager_v1 nor zwlr_data_control_manager_v1?)");
                 unsafe { aether_wayland_disconnect(ctx) };
                 return;
             }

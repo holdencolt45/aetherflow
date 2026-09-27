@@ -34,21 +34,86 @@
 #include <errno.h>
 #include <poll.h>
 
+/* This file is compiled *twice* by build.rs: once as-is (the classic wlr
+ * data-control protocol), and once with AETHER_DC_EXT defined (the
+ * standardized ext-data-control-v1 successor). The two protocols are
+ * wire-identical modulo the name, so every protocol-specific type or
+ * function is behind a DC_ (type) or dc_ (function) macro here rather
+ * than duplicating this file's ~500 lines of read/write/mime-picking
+ * logic. Each compile emits its own variant-suffixed public functions
+ * (_zwlr / _ext); clipboard_dispatch.c picks between them at runtime
+ * based on which manager the compositor actually advertised (KWin only
+ * ever advertises ext_; wlroots compositors only ever advertise zwlr_),
+ * and is the only place that exposes the plain aether_clipboard_ names
+ * the rest of the codebase calls. */
+#ifdef AETHER_DC_EXT
+#include "protocol-edc-client.h"
+#define DC_MANAGER_T struct ext_data_control_manager_v1
+#define DC_DEVICE_T struct ext_data_control_device_v1
+#define DC_OFFER_T struct ext_data_control_offer_v1
+#define DC_SOURCE_T struct ext_data_control_source_v1
+#define DC_DEVICE_LISTENER_T ext_data_control_device_v1_listener
+#define DC_OFFER_LISTENER_T ext_data_control_offer_v1_listener
+#define DC_SOURCE_LISTENER_T ext_data_control_source_v1_listener
+#define dc_manager_get_data_device ext_data_control_manager_v1_get_data_device
+#define dc_manager_create_data_source ext_data_control_manager_v1_create_data_source
+#define dc_device_add_listener ext_data_control_device_v1_add_listener
+#define dc_device_set_selection ext_data_control_device_v1_set_selection
+#define dc_device_destroy ext_data_control_device_v1_destroy
+#define dc_offer_add_listener ext_data_control_offer_v1_add_listener
+#define dc_offer_receive ext_data_control_offer_v1_receive
+#define dc_offer_destroy ext_data_control_offer_v1_destroy
+#define dc_source_add_listener ext_data_control_source_v1_add_listener
+#define dc_source_offer ext_data_control_source_v1_offer
+#define dc_source_destroy ext_data_control_source_v1_destroy
+#define AETHER_CLIPBOARD_CREATE aether_clipboard_create_ext
+#define AETHER_CLIPBOARD_DESTROY aether_clipboard_destroy_ext
+#define AETHER_CLIPBOARD_READ aether_clipboard_read_ext
+#define AETHER_CLIPBOARD_WRITE aether_clipboard_write_ext
+#define AETHER_CLIPBOARD_FLUSH aether_clipboard_flush_ext
+#define AETHER_CLIPBOARD_WATCH aether_clipboard_watch_ext
+#else
 #include "protocol-dc-client.h"
+#define DC_MANAGER_T struct zwlr_data_control_manager_v1
+#define DC_DEVICE_T struct zwlr_data_control_device_v1
+#define DC_OFFER_T struct zwlr_data_control_offer_v1
+#define DC_SOURCE_T struct zwlr_data_control_source_v1
+#define DC_DEVICE_LISTENER_T zwlr_data_control_device_v1_listener
+#define DC_OFFER_LISTENER_T zwlr_data_control_offer_v1_listener
+#define DC_SOURCE_LISTENER_T zwlr_data_control_source_v1_listener
+#define dc_manager_get_data_device zwlr_data_control_manager_v1_get_data_device
+#define dc_manager_create_data_source zwlr_data_control_manager_v1_create_data_source
+#define dc_device_add_listener zwlr_data_control_device_v1_add_listener
+#define dc_device_set_selection zwlr_data_control_device_v1_set_selection
+#define dc_device_destroy zwlr_data_control_device_v1_destroy
+#define dc_offer_add_listener zwlr_data_control_offer_v1_add_listener
+#define dc_offer_receive zwlr_data_control_offer_v1_receive
+#define dc_offer_destroy zwlr_data_control_offer_v1_destroy
+#define dc_source_add_listener zwlr_data_control_source_v1_add_listener
+#define dc_source_offer zwlr_data_control_source_v1_offer
+#define dc_source_destroy zwlr_data_control_source_v1_destroy
+#define AETHER_CLIPBOARD_CREATE aether_clipboard_create_zwlr
+#define AETHER_CLIPBOARD_DESTROY aether_clipboard_destroy_zwlr
+#define AETHER_CLIPBOARD_READ aether_clipboard_read_zwlr
+#define AETHER_CLIPBOARD_WRITE aether_clipboard_write_zwlr
+#define AETHER_CLIPBOARD_FLUSH aether_clipboard_flush_zwlr
+#define AETHER_CLIPBOARD_WATCH aether_clipboard_watch_zwlr
+#endif
 
 #define AETHER_CLIPBOARD_MAX_MIME 16
 
 struct aether_clipboard {
     AetherWaylandCtx *ctx;
-    struct zwlr_data_control_device_v1 *device;
+    DC_MANAGER_T *mgr;
+    DC_DEVICE_T *device;
 
     /* Most recent offer advertised as the current selection. */
-    struct zwlr_data_control_offer_v1 *current_offer;
+    DC_OFFER_T *current_offer;
     char *current_mimes[AETHER_CLIPBOARD_MAX_MIME];
     int current_mime_count;
 
     /* Outgoing write: our own source + the data we're serving. */
-    struct zwlr_data_control_source_v1 *write_source;
+    DC_SOURCE_T *write_source;
     char *write_mime;
     uint8_t *write_data;
     uint32_t write_size;
@@ -65,7 +130,7 @@ struct aether_clipboard {
 /* Offer listener: collect advertised MIME types                                 */
 
 static void
-offer_handle_offer(void *data, struct zwlr_data_control_offer_v1 *offer,
+offer_handle_offer(void *data, DC_OFFER_T *offer,
     const char *mime_type)
 {
     (void)offer;
@@ -74,7 +139,7 @@ offer_handle_offer(void *data, struct zwlr_data_control_offer_v1 *offer,
     cb->current_mimes[cb->current_mime_count++] = strdup(mime_type);
 }
 
-static const struct zwlr_data_control_offer_v1_listener offer_listener = {
+static const struct DC_OFFER_LISTENER_T offer_listener = {
     .offer = offer_handle_offer,
 };
 
@@ -148,7 +213,7 @@ clear_current_offer(struct aether_clipboard *cb)
     }
     cb->current_mime_count = 0;
     if (cb->current_offer) {
-        zwlr_data_control_offer_v1_destroy(cb->current_offer);
+        dc_offer_destroy(cb->current_offer);
         cb->current_offer = NULL;
     }
 }
@@ -157,8 +222,8 @@ clear_current_offer(struct aether_clipboard *cb)
 /* Device listener: track data_offer / selection / finished                      */
 
 static void
-device_handle_data_offer(void *data, struct zwlr_data_control_device_v1 *device,
-    struct zwlr_data_control_offer_v1 *offer)
+device_handle_data_offer(void *data, DC_DEVICE_T *device,
+    DC_OFFER_T *offer)
 {
     (void)device;
     struct aether_clipboard *cb = data;
@@ -177,12 +242,12 @@ device_handle_data_offer(void *data, struct zwlr_data_control_device_v1 *device,
     }
     cb->current_mime_count = 0;
 
-    zwlr_data_control_offer_v1_add_listener(offer, &offer_listener, cb);
+    dc_offer_add_listener(offer, &offer_listener, cb);
 }
 
 static void
-device_handle_selection(void *data, struct zwlr_data_control_device_v1 *device,
-    struct zwlr_data_control_offer_v1 *offer)
+device_handle_selection(void *data, DC_DEVICE_T *device,
+    DC_OFFER_T *offer)
 {
     (void)device;
     struct aether_clipboard *cb = data;
@@ -190,14 +255,14 @@ device_handle_selection(void *data, struct zwlr_data_control_device_v1 *device,
 
     /* Destroy the previous offer (if any) now that a new one supersedes it. */
     if (cb->current_offer && cb->current_offer != offer) {
-        zwlr_data_control_offer_v1_destroy(cb->current_offer);
+        dc_offer_destroy(cb->current_offer);
     }
     cb->current_offer = offer; /* may be NULL if selection was cleared */
     cb->announce_pending = 1;
 }
 
 static void
-device_handle_finished(void *data, struct zwlr_data_control_device_v1 *device)
+device_handle_finished(void *data, DC_DEVICE_T *device)
 {
     (void)device;
     struct aether_clipboard *cb = data;
@@ -208,14 +273,14 @@ device_handle_finished(void *data, struct zwlr_data_control_device_v1 *device)
 
 static void
 device_handle_primary_selection(void *data,
-    struct zwlr_data_control_device_v1 *device,
-    struct zwlr_data_control_offer_v1 *offer)
+    DC_DEVICE_T *device,
+    DC_OFFER_T *offer)
 {
     (void)data; (void)device; (void)offer;
     /* Primary selection (X11-style middle-click paste) not handled. */
 }
 
-static const struct zwlr_data_control_device_v1_listener device_listener = {
+static const struct DC_DEVICE_LISTENER_T device_listener = {
     .data_offer = device_handle_data_offer,
     .selection = device_handle_selection,
     .finished = device_handle_finished,
@@ -256,7 +321,7 @@ clip_send_thread(void *arg)
 }
 
 static void
-source_handle_send(void *data, struct zwlr_data_control_source_v1 *source,
+source_handle_send(void *data, DC_SOURCE_T *source,
     const char *mime_type, int32_t fd)
 {
     (void)source;
@@ -289,13 +354,13 @@ source_handle_send(void *data, struct zwlr_data_control_source_v1 *source,
 }
 
 static void
-source_handle_cancelled(void *data, struct zwlr_data_control_source_v1 *source)
+source_handle_cancelled(void *data, DC_SOURCE_T *source)
 {
     struct aether_clipboard *cb = data;
     if (!cb) return;
     /* Another client took ownership of the selection; free our copy. */
     if (cb->write_source == source) {
-        zwlr_data_control_source_v1_destroy(source);
+        dc_source_destroy(source);
         cb->write_source = NULL;
         free(cb->write_mime);
         cb->write_mime = NULL;
@@ -305,7 +370,7 @@ source_handle_cancelled(void *data, struct zwlr_data_control_source_v1 *source)
     }
 }
 
-static const struct zwlr_data_control_source_v1_listener source_listener = {
+static const struct DC_SOURCE_LISTENER_T source_listener = {
     .send = source_handle_send,
     .cancelled = source_handle_cancelled,
 };
@@ -314,45 +379,50 @@ static const struct zwlr_data_control_source_v1_listener source_listener = {
 /* Public API                                                                     */
 
 struct aether_clipboard *
-aether_clipboard_create(AetherWaylandCtx *ctx)
+AETHER_CLIPBOARD_CREATE(AetherWaylandCtx *ctx)
 {
-    if (!ctx || !ctx->data_control_mgr || !ctx->seat) return NULL;
+#ifdef AETHER_DC_EXT
+    DC_MANAGER_T *mgr = (DC_MANAGER_T *)ctx->ext_data_control_mgr;
+#else
+    DC_MANAGER_T *mgr = ctx->data_control_mgr;
+#endif
+    if (!ctx || !mgr || !ctx->seat) return NULL;
 
     struct aether_clipboard *cb = calloc(1, sizeof(*cb));
     if (!cb) return NULL;
 
     cb->ctx = ctx;
-    cb->device = zwlr_data_control_manager_v1_get_data_device(
-        ctx->data_control_mgr, ctx->seat);
+    cb->mgr = mgr;
+    cb->device = dc_manager_get_data_device(mgr, ctx->seat);
     if (!cb->device) {
         free(cb);
         return NULL;
     }
 
-    zwlr_data_control_device_v1_add_listener(cb->device, &device_listener, cb);
+    dc_device_add_listener(cb->device, &device_listener, cb);
     wl_display_roundtrip(ctx->display);
 
     return cb;
 }
 
 void
-aether_clipboard_destroy(struct aether_clipboard *cb)
+AETHER_CLIPBOARD_DESTROY(struct aether_clipboard *cb)
 {
     if (!cb) return;
 
     clear_current_offer(cb);
 
-    if (cb->write_source) zwlr_data_control_source_v1_destroy(cb->write_source);
+    if (cb->write_source) dc_source_destroy(cb->write_source);
     free(cb->write_mime);
     free(cb->write_data);
 
-    if (cb->device) zwlr_data_control_device_v1_destroy(cb->device);
+    if (cb->device) dc_device_destroy(cb->device);
 
     free(cb);
 }
 
 uint8_t *
-aether_clipboard_read(struct aether_clipboard *cb, const char *mime, uint32_t *out_size)
+AETHER_CLIPBOARD_READ(struct aether_clipboard *cb, const char *mime, uint32_t *out_size)
 {
     if (out_size) *out_size = 0;
     if (!cb || !cb->current_offer || !mime) return NULL;
@@ -366,7 +436,7 @@ aether_clipboard_read(struct aether_clipboard *cb, const char *mime, uint32_t *o
     int fds[2];
     if (pipe(fds) != 0) return NULL;
 
-    zwlr_data_control_offer_v1_receive(cb->current_offer, mime, fds[1]);
+    dc_offer_receive(cb->current_offer, mime, fds[1]);
     close(fds[1]);
     wl_display_flush(cb->ctx->display);
 
@@ -428,10 +498,10 @@ aether_clipboard_read(struct aether_clipboard *cb, const char *mime, uint32_t *o
 }
 
 bool
-aether_clipboard_write(struct aether_clipboard *cb, const char *mime,
+AETHER_CLIPBOARD_WRITE(struct aether_clipboard *cb, const char *mime,
     const uint8_t *data, uint32_t size)
 {
-    if (!cb || !cb->device || !cb->ctx->data_control_mgr || !mime || !data) return false;
+    if (!cb || !cb->device || !cb->mgr || !mime || !data) return false;
     /* A full-screen PNG is a few megabytes. Anything past this is not a
      * paste we should pin in memory or hand to another app in one write. */
     if (size > 32u * 1024u * 1024u) {
@@ -441,7 +511,7 @@ aether_clipboard_write(struct aether_clipboard *cb, const char *mime,
 
     /* Drop any previous outgoing source before creating a new one. */
     if (cb->write_source) {
-        zwlr_data_control_source_v1_destroy(cb->write_source);
+        dc_source_destroy(cb->write_source);
         cb->write_source = NULL;
     }
     free(cb->write_mime);
@@ -459,20 +529,19 @@ aether_clipboard_write(struct aether_clipboard *cb, const char *mime,
     memcpy(cb->write_data, data, size);
     cb->write_size = size;
 
-    cb->write_source = zwlr_data_control_manager_v1_create_data_source(
-        cb->ctx->data_control_mgr);
+    cb->write_source = dc_manager_create_data_source(cb->mgr);
     if (!cb->write_source) return false;
 
-    zwlr_data_control_source_v1_add_listener(cb->write_source, &source_listener, cb);
-    zwlr_data_control_source_v1_offer(cb->write_source, mime);
-    zwlr_data_control_device_v1_set_selection(cb->device, cb->write_source);
+    dc_source_add_listener(cb->write_source, &source_listener, cb);
+    dc_source_offer(cb->write_source, mime);
+    dc_device_set_selection(cb->device, cb->write_source);
     wl_display_roundtrip(cb->ctx->display);
 
     return true;
 }
 
 void
-aether_clipboard_flush(struct aether_clipboard *cb)
+AETHER_CLIPBOARD_FLUSH(struct aether_clipboard *cb)
 {
     if (!cb || !cb->announce_pending || !cb->callback) return;
     cb->announce_pending = 0;
@@ -483,7 +552,7 @@ aether_clipboard_flush(struct aether_clipboard *cb)
 }
 
 void
-aether_clipboard_watch(struct aether_clipboard *cb,
+AETHER_CLIPBOARD_WATCH(struct aether_clipboard *cb,
     aether_clipboard_callback callback, void *user_data)
 {
     if (!cb) return;
