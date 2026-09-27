@@ -159,6 +159,21 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(root.join(rel_path))
 }
 
+/// Temp-file path used for an atomic write-then-rename into `full_path`.
+/// Appends to the *whole* file name rather than using `with_extension`
+/// (which replaces the existing extension) -- two concurrently-syncing
+/// files that share a stem but differ only in extension, e.g.
+/// "photo.jpg" and "photo.png", would otherwise both resolve to the same
+/// temp path and race on the same file.
+fn tmp_path_for(full_path: &Path) -> PathBuf {
+    let tmp_name = format!(
+        "{}.aetherflow-tmp-{}",
+        full_path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    );
+    full_path.with_file_name(tmp_name)
+}
+
 fn manifest_entry_to_local(e: &ManifestEntry) -> Option<([u8; 32], i64)> {
     let hash: [u8; 32] = e.hash.as_slice().try_into().ok()?;
     Some((hash, e.mtime))
@@ -455,10 +470,7 @@ async fn handle_file_chunk(chunk: FileChunk, state: &Arc<SyncState>) {
     // place -- atomic on the same filesystem, so a reader never sees a
     // partially-written file, and a crash mid-transfer never corrupts
     // the previous good version.
-    let tmp_path = full_path.with_extension(format!(
-        "aetherflow-tmp-{}",
-        std::process::id()
-    ));
+    let tmp_path = tmp_path_for(&full_path);
     let write_result = tokio::fs::write(&tmp_path, &full)
         .await
         .and_then(|_| std::fs::rename(&tmp_path, &full_path));
@@ -601,6 +613,15 @@ mod tests {
         assert_ne!(hash_file(&file_a).unwrap(), hash_file(&file_b).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_path_differs_for_same_stem_different_extension() {
+        let root = Path::new("/tmp/aetherflow-shared");
+        let jpg_tmp = tmp_path_for(&root.join("photo.jpg"));
+        let png_tmp = tmp_path_for(&root.join("photo.png"));
+        assert_ne!(jpg_tmp, png_tmp, "concurrent transfers of photo.jpg and photo.png must not share a temp path");
+        assert_eq!(jpg_tmp.parent(), Some(root));
     }
 
     #[test]
