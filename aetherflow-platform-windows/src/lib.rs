@@ -250,8 +250,7 @@ impl WindowsCapture {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = edge;
-            Self {}
+            Self { edge }
         }
     }
 }

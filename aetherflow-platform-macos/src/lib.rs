@@ -1368,8 +1368,7 @@ impl MacOSCapture {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = edge;
-            Self {}
+            Self { edge }
         }
     }
 }
