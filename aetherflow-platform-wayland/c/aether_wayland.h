@@ -19,11 +19,12 @@ struct AetherWaylandCtx {
     struct zwlr_layer_shell_v1 *layer_shell;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
     struct zwlr_data_control_manager_v1 *data_control_mgr;
-    /* Standardized successor to zwlr_data_control_manager_v1 (same wire
-     * protocol, renamed interfaces) -- newer compositors (e.g. KWin 6.1+)
-     * advertise only this one, not the wlr original. See clipboard.c's
-     * dc_ops abstraction for how callers use whichever is bound. */
-    struct ext_data_control_manager_v1 *ext_data_control_mgr;
+    // ext_data_control_manager_v1: the standardized successor KWin actually
+    // implements (it never implemented the zwlr_ one above). Kept as a
+    // separate field/opaque pointer rather than unifying with
+    // data_control_mgr -- see clipboard.c's AETHER_DC_EXT half for why
+    // this needs its own compiled variant, not just a cast.
+    void *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
 
@@ -50,6 +51,7 @@ bool aether_wayland_has_virtual_keyboard(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_layer_shell(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_pointer_constraints(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_data_control(const AetherWaylandCtx* ctx);
+bool aether_wayland_has_ext_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx* ctx);
 
@@ -99,6 +101,12 @@ void aether_keyboard_set_numlock(AetherVirtualKeyboard* kb, bool on);
 bool aether_keyboard_set_layout(AetherVirtualKeyboard* kb,
     const char* layout, const char* variant);
 
+// Force this keyboard's Num Lock / Caps Lock state, overriding whatever it
+// picked up from key() presses forwarded so far this session. Called once
+// when a session hands control to this machine, with the real host
+// keyboard's current state -- see the doc comment in virtual_keyboard.c.
+void aether_keyboard_set_locked_modifiers(AetherVirtualKeyboard* kb, bool num_lock, bool caps_lock);
+
 // Keymap (to be implemented)
 bool aether_keyboard_upload_keymap(AetherVirtualKeyboard* kb, const uint8_t* data, uint32_t size);
 
@@ -118,6 +126,10 @@ enum aether_edge {
 typedef void (*aether_edge_capture_callback)(bool entered, int edge, void *user_data);
 typedef void (*aether_button_callback)(uint32_t button, bool pressed, void *user_data);
 typedef void (*aether_key_callback)(uint32_t key, bool pressed, void *user_data);
+// `num_lock`/`caps_lock` are the real keyboard's current locked state,
+// decoded from the standard "evdev" XKB rules' Mod2/Lock bits -- see
+// handle_keyboard_modifiers() in edge_capture.c.
+typedef void (*aether_modifiers_callback)(bool num_lock, bool caps_lock, void *user_data);
 
 struct edge_capture;
 struct edge_capture *aether_edge_capture_create(void);
@@ -199,8 +211,9 @@ int aether_wayland_dispatch(AetherWaylandCtx *ctx);
 // in a loop that needs to observe an external stop flag.
 int aether_wayland_dispatch_timeout(AetherWaylandCtx *ctx, int timeout_ms);
 
-// Clipboard (zwlr_data_control_manager_v1 or ext_data_control_manager_v1,
-// whichever the compositor advertised -- see clipboard.c's dc_ops)
+// Clipboard (ext_data_control_manager_v1, or zwlr_data_control_manager_v1
+// on compositors that only implement the older wlr protocol -- picked at
+// runtime in clipboard_dispatch.c)
 typedef void (*aether_clipboard_callback)(const char *mime, void *user_data);
 
 struct aether_clipboard;

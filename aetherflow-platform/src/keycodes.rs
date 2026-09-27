@@ -14,10 +14,11 @@
 //!
 //! Scope: the common subset used by everyday typing -- letters, digits,
 //! whitespace/control keys, punctuation, arrows, function keys F1-F12,
-//! and the eight standard modifier keys. Codes outside this subset are
-//! rejected with a clear error by each driver's `key()` rather than
-//! silently mis-mapped or dropped; extending a table is just adding a
-//! match arm using the reference below, not a design change.
+//! the eight standard modifier keys, and (evdev only, for now) the
+//! numeric keypad. Codes outside this subset are rejected with a clear
+//! error by each driver's `key()` rather than silently mis-mapped or
+//! dropped; extending a table is just adding a match arm using the
+//! reference below, not a design change.
 //!
 //! Reference: USB HID Usage Tables 1.12, §10 (Keyboard/Keypad Page).
 
@@ -542,6 +543,23 @@ mod tests {
     #[test]
     fn evdev_round_trips_for_every_supported_hid_usage() {
         for &hid in ALL_HID_USAGES {
+            let evdev = hid_to_evdev(hid).unwrap_or_else(|| panic!("hid_to_evdev missing 0x{hid:02x}"));
+            let back = evdev_to_hid(evdev).unwrap_or_else(|| panic!("evdev_to_hid missing evdev {evdev}"));
+            assert_eq!(back, hid, "evdev round-trip mismatch for HID 0x{hid:02x}");
+        }
+    }
+
+    /// Numeric keypad HID usages -- evdev-only for now (see module doc), so
+    /// kept out of [`ALL_HID_USAGES`] rather than failing the vk/macOS
+    /// round-trip tests, which don't have keypad entries yet.
+    const KEYPAD_HID_USAGES: &[u32] = &[
+        0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61,
+        0x62, 0x63,
+    ];
+
+    #[test]
+    fn evdev_round_trips_for_every_supported_keypad_usage() {
+        for &hid in KEYPAD_HID_USAGES {
             let evdev = hid_to_evdev(hid).unwrap_or_else(|| panic!("hid_to_evdev missing 0x{hid:02x}"));
             let back = evdev_to_hid(evdev).unwrap_or_else(|| panic!("evdev_to_hid missing evdev {evdev}"));
             assert_eq!(back, hid, "evdev round-trip mismatch for HID 0x{hid:02x}");

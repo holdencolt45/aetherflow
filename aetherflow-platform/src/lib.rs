@@ -70,6 +70,12 @@ pub enum CaptureEvent {
     /// right — the Wayland axis direction. A Mac capture driver flips
     /// its vertical sign before emitting this.
     Scroll { dx: i32, dy: i32 },
+    /// The host's real Num Lock / Caps Lock state, whenever it's known
+    /// (typically once, right as capture begins) -- lets the controlled
+    /// machine's injector match it instead of starting from a fresh
+    /// virtual keyboard's default unlocked state. See
+    /// `InputInject::set_locked_modifiers`.
+    Modifiers { num_lock: bool, caps_lock: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +126,16 @@ pub trait InputInject: Send + Sync {
     fn set_keyboard_layout(&self, _layout: &str) -> bool {
         false
     }
+    /// Forces this machine's Num Lock / Caps Lock state to match the real
+    /// host keyboard's current state. Called once per session, when
+    /// control first hands over to this machine -- without it, a fresh
+    /// virtual keyboard's lock-modifier state depends on how many toggle
+    /// keypresses happened to be forwarded during the session, not on the
+    /// host's actual state, so the numpad can silently send navigation
+    /// keys instead of digits. Default is a no-op for injectors that don't
+    /// track their own separate modifier state (e.g. `/dev/uinput`, where
+    /// the kernel already keeps every device's LEDs in sync).
+    fn set_locked_modifiers(&self, _num_lock: bool, _caps_lock: bool) {}
 }
 
 /// Captures local input at the screen edges (used when this machine is the

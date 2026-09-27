@@ -166,6 +166,37 @@ void aether_keyboard_key(AetherVirtualKeyboard *kb, uint32_t time, uint32_t key,
 }
 
 /**
+ * aether_keyboard_set_locked_modifiers — force this keyboard's Num Lock /
+ * Caps Lock state to match the real host keyboard.
+ *
+ * kb->xkb_state starts fresh (both unlocked) whenever the keyboard is
+ * created, same as a brand-new physical keyboard would -- it only tracks
+ * *changes* forwarded through key(), never the host's ambient state at
+ * connect time. Without this, whether the numpad types digits or sends
+ * navigation escapes depends on how many times Num Lock happened to be
+ * toggled before the session started, not on the host's actual current
+ * state. Called once when a session hands control to this machine.
+ */
+void aether_keyboard_set_locked_modifiers(AetherVirtualKeyboard *kb, bool num_lock, bool caps_lock)
+{
+    if (!kb || !kb->keyboard || !kb->xkb_state) return;
+
+    /* Same "evdev" XKB rules bit positions as edge_capture.c's capture
+     * side: Lock (Caps) = bit 1, Mod2 (Num) = bit 4. */
+    uint32_t locked = 0;
+    if (caps_lock) locked |= (1u << 1);
+    if (num_lock) locked |= (1u << 4);
+
+    xkb_state_update_mask(kb->xkb_state, 0, 0, locked, 0, 0, 0);
+
+    uint32_t depressed = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_DEPRESSED);
+    uint32_t latched = xkb_state_serialize_mods(kb->xkb_state, XKB_STATE_MODS_LATCHED);
+    uint32_t group = xkb_state_serialize_layout(kb->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+    zwp_virtual_keyboard_v1_modifiers(kb->keyboard, depressed, latched, locked, group);
+    if (kb->display) wl_display_flush(kb->display);
+}
+
+/**
  * Upload a keymap using a memfd.
  *
  * This is a production-grade implementation that:

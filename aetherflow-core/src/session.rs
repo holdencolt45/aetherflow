@@ -355,6 +355,14 @@ async fn run_host_capture_loop(
                     msg: Some(Msg::Scroll(Scroll { dx, dy })),
                 }
             }
+            CaptureEvent::Modifiers { num_lock, caps_lock } => {
+                debug!(num_lock, caps_lock, "capture: Modifiers, sending over network");
+                Envelope {
+                    msg: Some(Msg::Modifiers(ModifierState {
+                        mask: (num_lock as u32) | (caps_lock as u32) << 1,
+                    })),
+                }
+            }
         };
 
         if out.send(envelope).is_err() {
@@ -402,10 +410,13 @@ async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInjec
                 debug!("key failed: {e}");
             }
         }
-        Some(Msg::Modifiers(ModifierState { .. })) => {
-            // Modifier mask is currently informational only -- the
-            // Wayland injector tracks held keys itself via key()
-            // press/release pairs and doesn't need an explicit mask.
+        Some(Msg::Modifiers(ModifierState { mask })) => {
+            // Bit 0 = Num Lock, bit 1 = Caps Lock (see `Envelope.Modifiers`
+            // in the .proto) -- the host's real lock-key state, sent once
+            // as control hands over, so this machine's virtual keyboard
+            // doesn't have to guess it from toggle keys forwarded so far
+            // this session (see `InputInject::set_locked_modifiers`).
+            injector.set_locked_modifiers(mask & 0x1 != 0, mask & 0x2 != 0);
         }
         Some(Msg::Leave(_)) => {
             // Control handed back to the peer: release anything we're

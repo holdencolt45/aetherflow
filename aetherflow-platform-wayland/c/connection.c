@@ -318,6 +318,11 @@ bool aether_wayland_has_data_control(const AetherWaylandCtx *ctx)
     return ctx && (ctx->data_control_mgr != NULL || ctx->ext_data_control_mgr != NULL);
 }
 
+bool aether_wayland_has_ext_data_control(const AetherWaylandCtx *ctx)
+{
+    return ctx && ctx->ext_data_control_mgr != NULL;
+}
+
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx *ctx)
 {
     return ctx && ctx->relative_pointer_mgr != NULL;
