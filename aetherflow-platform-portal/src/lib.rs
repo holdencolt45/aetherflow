@@ -35,20 +35,70 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, info, warn};
 
-/// A single barrier ID; portal barrier IDs must be non-zero.
-const EDGE_BARRIER_ID: u32 = 1;
+/// One portal zone (a monitor), in portal zone coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Zone {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
 
-/// The one edge (in the combined virtual-desktop bounding box across every
-/// zone the portal reports) that hands off to the peer -- same semantics
-/// as `aetherflow_platform::Edge` everywhere else in the project.
-fn edge_barrier(edge: Edge, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Barrier {
-    let pos = match edge {
-        Edge::Right => (max_x - 1, min_y, max_x - 1, max_y - 1),
-        Edge::Left => (min_x, min_y, min_x, max_y - 1),
-        Edge::Top => (min_x, min_y, max_x - 1, min_y),
-        Edge::Bottom => (min_x, max_y - 1, max_x - 1, max_y - 1),
+/// The zones that sit on the outer `edge` of the combined desktop -- the
+/// only places a barrier is allowed (the spec rejects barriers that are
+/// not on a zone edge, e.g. a right barrier spanning a taller left monitor).
+fn edge_zones(edge: Edge, zones: &[Zone]) -> Vec<Zone> {
+    let extreme = match edge {
+        Edge::Right => zones.iter().map(|z| z.x + z.w).max(),
+        Edge::Left => zones.iter().map(|z| z.x).min(),
+        Edge::Top => zones.iter().map(|z| z.y).min(),
+        Edge::Bottom => zones.iter().map(|z| z.y + z.h).max(),
     };
-    Barrier::new(NonZero::new(EDGE_BARRIER_ID).unwrap(), pos)
+    let Some(extreme) = extreme else { return Vec::new() };
+    zones
+        .iter()
+        .copied()
+        .filter(|z| match edge {
+            Edge::Right => z.x + z.w == extreme,
+            Edge::Left => z.x == extreme,
+            Edge::Top => z.y == extreme,
+            Edge::Bottom => z.y + z.h == extreme,
+        })
+        .collect()
+}
+
+/// Barrier on `zone`'s `edge`. Per the InputCapture spec a right/bottom
+/// barrier sits one past the last pixel (x + width, y + height): for a
+/// 1920x1080 zone at 0,0 the right edge is `1920, 0, 1920, 1079`.
+fn barrier_position(edge: Edge, zone: Zone) -> (i32, i32, i32, i32) {
+    let Zone { x, y, w, h } = zone;
+    match edge {
+        Edge::Right => (x + w, y, x + w, y + h - 1),
+        Edge::Left => (x, y, x, y + h - 1),
+        Edge::Top => (x, y, x + w - 1, y),
+        Edge::Bottom => (x, y + h, x + w - 1, y + h),
+    }
+}
+
+fn edge_barrier(edge: Edge, zone: Zone, id: u32) -> Barrier {
+    Barrier::new(NonZero::new(id).expect("barrier ids start at 1"), barrier_position(edge, zone))
+}
+
+/// The edge zone the cursor crossed out of: the one whose extent along the
+/// edge contains the cursor, else the nearest.
+fn crossed_zone(edge: Edge, zones: &[Zone], cx: f32, cy: f32) -> Zone {
+    let distance = |z: &Zone| {
+        let (lo, hi, c) = match edge {
+            Edge::Right | Edge::Left => (z.y as f32, (z.y + z.h) as f32, cy),
+            Edge::Top | Edge::Bottom => (z.x as f32, (z.x + z.w) as f32, cx),
+        };
+        if c < lo { lo - c } else if c >= hi { c - hi + 1.0 } else { 0.0 }
+    };
+    zones
+        .iter()
+        .copied()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .expect("edge_zones is never empty once start() succeeds")
 }
 
 /// Wire edge code matching what the Wayland driver and the client's
@@ -62,19 +112,11 @@ fn wire_edge(edge: Edge) -> i32 {
     }
 }
 
-/// Length of the crossed edge, in the axis that varies along it -- used to
-/// turn a cursor position into a 0..=10000 fraction (and back).
-fn edge_span(edge: Edge, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> i32 {
-    match edge {
-        Edge::Right | Edge::Left => max_y - min_y,
-        Edge::Top | Edge::Bottom => max_x - min_x,
-    }
-}
-
-fn fraction_along(edge: Edge, x: f32, y: f32, min_x: i32, min_y: i32, span: i32) -> i32 {
-    let (origin, coord) = match edge {
-        Edge::Right | Edge::Left => (min_y as f32, y),
-        Edge::Top | Edge::Bottom => (min_x as f32, x),
+/// How far along `zone`'s edge the cursor crossed, 0..=10000.
+fn fraction_along(edge: Edge, x: f32, y: f32, zone: Zone) -> i32 {
+    let (origin, coord, span) = match edge {
+        Edge::Right | Edge::Left => (zone.y as f32, y, zone.h),
+        Edge::Top | Edge::Bottom => (zone.x as f32, x, zone.w),
     };
     if span <= 0 {
         return 0;
@@ -84,13 +126,15 @@ fn fraction_along(edge: Edge, x: f32, y: f32, min_x: i32, min_y: i32, span: i32)
 
 /// The position `release()` should ask the compositor to restore the
 /// cursor to, given `along_bp` (0..=10000) reported by the peer.
-fn cursor_position_for(edge: Edge, along_bp: i32, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> (f64, f64) {
+fn cursor_position_for(edge: Edge, along_bp: i32, zone: Zone) -> (f64, f64) {
     let bp = along_bp.clamp(0, 10_000) as f64 / 10_000.0;
+    let Zone { x, y, w, h } = zone;
+    let (x, y, w, h) = (x as f64, y as f64, w as f64, h as f64);
     match edge {
-        Edge::Right => (max_x as f64 - 1.0, min_y as f64 + bp * (max_y - min_y) as f64),
-        Edge::Left => (min_x as f64, min_y as f64 + bp * (max_y - min_y) as f64),
-        Edge::Top => (min_x as f64 + bp * (max_x - min_x) as f64, min_y as f64),
-        Edge::Bottom => (min_x as f64 + bp * (max_x - min_x) as f64, max_y as f64 - 1.0),
+        Edge::Right => (x + w - 1.0, y + bp * h),
+        Edge::Left => (x, y + bp * h),
+        Edge::Top => (x + bp * w, y),
+        Edge::Bottom => (x + bp * w, y + h - 1.0),
     }
 }
 
@@ -108,24 +152,30 @@ fn evdev_button_to_platform(code: u32) -> MouseButton {
 
 /// Approximate pixels per discrete wheel notch, for devices that only
 /// report `scroll_discrete` (a plain, non-hi-res mouse wheel) rather than
-/// pixel-precise `scroll` deltas. No universally-correct value exists --
-/// this matches common libinput/GNOME line-scroll conventions.
-const PIXELS_PER_DISCRETE_NOTCH: f32 = 20.0;
+/// pixel-precise `scroll` deltas. Matches what Wayland compositors report
+/// per notch, and what the uinput injector turns back into one notch.
+const PIXELS_PER_DISCRETE_NOTCH: f32 = 15.0;
 
 enum Control {
     Release { along_bp: i32 },
     Stop,
 }
 
-/// Bounding box (in portal zone coordinates) of every zone the compositor
-/// reported, plus the length of the configured edge within it.
-#[derive(Clone, Copy)]
-struct Bounds {
-    min_x: i32,
-    min_y: i32,
-    max_x: i32,
-    max_y: i32,
-    span: i32,
+/// Clears the flag when dropped, unless `disarm()`ed first.
+struct ClearOnDrop<'a>(Option<&'a AtomicBool>);
+
+impl ClearOnDrop<'_> {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 pub struct PortalCapture {
@@ -167,6 +217,9 @@ impl InputCapture for PortalCapture {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        // Any `?` below would otherwise leave `running` set, and every later
+        // start() would return Ok without doing anything.
+        let mut started = ClearOnDrop(Some(&self.running));
 
         let input_capture = PortalProxy::new().await.context("connecting to the InputCapture portal")?;
         let capabilities = Capabilities::Keyboard | Capabilities::Pointer;
@@ -197,24 +250,30 @@ impl InputCapture for PortalCapture {
         if zones.regions().is_empty() {
             anyhow::bail!("InputCapture portal reported no zones");
         }
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for region in zones.regions() {
-            min_x = min_x.min(region.x_offset());
-            min_y = min_y.min(region.y_offset());
-            max_x = max_x.max(region.x_offset() + region.width() as i32);
-            max_y = max_y.max(region.y_offset() + region.height() as i32);
-        }
-        let bounds = Bounds { min_x, min_y, max_x, max_y, span: edge_span(self.edge, min_x, min_y, max_x, max_y) };
-        info!(min_x, min_y, max_x, max_y, edge = ?self.edge, "portal capture: combined virtual desktop bounds");
+        let all_zones: Vec<Zone> = zones
+            .regions()
+            .iter()
+            .map(|r| Zone { x: r.x_offset(), y: r.y_offset(), w: r.width() as i32, h: r.height() as i32 })
+            .collect();
+        let edge_zones = edge_zones(self.edge, &all_zones);
+        info!(zones = ?all_zones, edge_zones = ?edge_zones, edge = ?self.edge, "portal capture: zones");
 
-        let barrier = edge_barrier(self.edge, min_x, min_y, max_x, max_y);
+        let barriers: Vec<Barrier> = edge_zones
+            .iter()
+            .zip(1u32..)
+            .map(|(zone, id)| edge_barrier(self.edge, *zone, id))
+            .collect();
         let barriers_response = input_capture
-            .set_pointer_barriers(&session, &[barrier], zones.zone_set(), SetPointerBarriersOptions::default())
+            .set_pointer_barriers(&session, &barriers, zones.zone_set(), SetPointerBarriersOptions::default())
             .await
             .context("InputCapture.SetPointerBarriers failed")?;
         let result = barriers_response.response().context("InputCapture.SetPointerBarriers was not approved")?;
         if !result.failed_barriers().is_empty() {
-            anyhow::bail!("compositor rejected the {:?} edge barrier", self.edge);
+            anyhow::bail!(
+                "compositor rejected {:?} edge barrier(s) {:?}",
+                self.edge,
+                result.failed_barriers()
+            );
         }
 
         let eis_fd = input_capture
@@ -231,7 +290,6 @@ impl InputCapture for PortalCapture {
         *self.control_tx.lock().unwrap() = Some(control_tx);
 
         let edge = self.edge;
-        let Bounds { min_x, min_y, max_x, max_y, span } = bounds;
         // reis's EIS event stream holds `Box<dyn FnOnce>` callbacks that
         // aren't `Send`, so it can't live in a `tokio::spawn`ed task on a
         // multi-threaded runtime. Give it its own thread with a
@@ -248,6 +306,7 @@ impl InputCapture for PortalCapture {
             let mut control_rx = control_rx;
             let mut captured = false;
             let mut activation_id: Option<u32> = None;
+            let mut active_zone = edge_zones[0];
 
             rt.block_on(async move {
                 // Built here, not passed in: reis's EIS event stream holds
@@ -339,13 +398,16 @@ impl InputCapture for PortalCapture {
                             activation_id = a.activation_id();
                             captured = true;
                             let (x, y) = a.cursor_position().unwrap_or((0.0, 0.0));
-                            let frac = fraction_along(edge, x, y, min_x, min_y, span);
-                            debug!(frac, "portal capture: Activated");
+                            active_zone = crossed_zone(edge, &edge_zones, x, y);
+                            let frac = fraction_along(edge, x, y, active_zone);
+                            debug!(frac, zone = ?active_zone, "portal capture: Activated");
+                            // host_w/h is the crossed monitor, not the whole
+                            // desktop: the client scales motion by it.
                             let _ = tx.send(CaptureEvent::Enter {
                                 x: frac,
                                 y: wire_edge(edge),
-                                host_w: max_x - min_x,
-                                host_h: max_y - min_y,
+                                host_w: active_zone.w,
+                                host_h: active_zone.h,
                             });
                         }
                         Some(_) = deactivated.next() => {
@@ -356,7 +418,7 @@ impl InputCapture for PortalCapture {
                         ctrl = control_rx.recv() => {
                             match ctrl {
                                 Some(Control::Release { along_bp }) => {
-                                    let pos = cursor_position_for(edge, along_bp, min_x, min_y, max_x, max_y);
+                                    let pos = cursor_position_for(edge, along_bp, active_zone);
                                     let opts = ReleaseOptions::default()
                                         .set_activation_id(activation_id)
                                         .set_cursor_position(pos);
@@ -381,6 +443,7 @@ impl InputCapture for PortalCapture {
         });
 
         *self.thread.lock().unwrap() = Some(thread);
+        started.disarm();
         Ok(())
     }
 
@@ -410,5 +473,45 @@ impl InputCapture for PortalCapture {
             let _ = tx.send(Control::Release { along_bp });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT: Zone = Zone { x: 0, y: 0, w: 1920, h: 1080 };
+    const RIGHT: Zone = Zone { x: 1920, y: 0, w: 1920, h: 1080 };
+
+    #[test]
+    fn barriers_match_the_spec_example() {
+        // org.freedesktop.portal.InputCapture.SetPointerBarriers, two
+        // 1920x1080 screens side by side.
+        assert_eq!(barrier_position(Edge::Right, RIGHT), (3840, 0, 3840, 1079));
+        assert_eq!(barrier_position(Edge::Left, LEFT), (0, 0, 0, 1079));
+        assert_eq!(barrier_position(Edge::Top, RIGHT), (1920, 0, 3839, 0));
+        assert_eq!(barrier_position(Edge::Bottom, LEFT), (0, 1080, 1919, 1080));
+    }
+
+    #[test]
+    fn only_zones_on_the_outer_edge_get_barriers() {
+        let tall_left = Zone { x: 0, y: 0, w: 2560, h: 1600 };
+        let short_right = Zone { x: 2560, y: 0, w: 1920, h: 1080 };
+        let zones = [tall_left, short_right];
+        assert_eq!(edge_zones(Edge::Right, &zones), vec![short_right]);
+        assert_eq!(edge_zones(Edge::Left, &zones), vec![tall_left]);
+        assert_eq!(edge_zones(Edge::Top, &zones), vec![tall_left, short_right]);
+        assert_eq!(edge_zones(Edge::Bottom, &zones), vec![tall_left]);
+    }
+
+    #[test]
+    fn enter_and_release_use_the_crossed_zone() {
+        let upper = Zone { x: 1920, y: 0, w: 1920, h: 1080 };
+        let lower = Zone { x: 1920, y: 1080, w: 1920, h: 1080 };
+        let zones = [upper, lower];
+        let crossed = crossed_zone(Edge::Right, &zones, 3839.0, 1620.0);
+        assert_eq!(crossed, lower);
+        assert_eq!(fraction_along(Edge::Right, 3839.0, 1620.0, crossed), 5000);
+        assert_eq!(cursor_position_for(Edge::Right, 5000, crossed), (3839.0, 1620.0));
     }
 }
