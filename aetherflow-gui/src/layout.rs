@@ -34,6 +34,7 @@ fn monitors() -> Vec<Monitor> {
         }
     }
     let found = hyprctl_monitors()
+        .or_else(kscreen_monitors)
         .or_else(macos_monitors)
         .unwrap_or_else(|| {
             vec![Monitor {
@@ -69,6 +70,39 @@ fn hyprctl_monitors() -> Option<Vec<Monitor>> {
                 w: m.get("width")?.as_i64()? as i32,
                 h: m.get("height")?.as_i64()? as i32,
             })
+        })
+        .filter(|m| m.w > 0 && m.h > 0)
+        .collect();
+    if monitors.is_empty() {
+        None
+    } else {
+        Some(monitors)
+    }
+}
+
+fn kscreen_monitors() -> Option<Vec<Monitor>> {
+    let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let outputs = value.get("outputs")?.as_array()?;
+    let monitors: Vec<Monitor> = outputs
+        .iter()
+        .filter(|o| o.get("connected").and_then(|c| c.as_bool()) == Some(true))
+        .filter(|o| o.get("enabled").and_then(|e| e.as_bool()) == Some(true))
+        .filter_map(|o| {
+            let name = o.get("name")?.as_str()?.to_string();
+            let pos = o.get("pos")?;
+            let x = pos.get("x")?.as_i64()? as i32;
+            let y = pos.get("y")?.as_i64()? as i32;
+            let current_mode_id = o.get("currentModeId")?.as_str()?;
+            let modes = o.get("modes")?.as_array()?;
+            let mode = modes.iter().find(|m| m.get("id").and_then(|i| i.as_str()) == Some(current_mode_id))?;
+            let size = mode.get("size")?;
+            let w = size.get("width")?.as_i64()? as i32;
+            let h = size.get("height")?.as_i64()? as i32;
+            Some(Monitor { name, x, y, w, h })
         })
         .filter(|m| m.w > 0 && m.h > 0)
         .collect();
