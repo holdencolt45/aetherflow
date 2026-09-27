@@ -203,6 +203,7 @@ extern "C" {
         user_data: *mut c_void,
     ) -> bool;
     fn aether_edge_capture_unlock_pointer(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_has_keyboard_focus(ec: *const EdgeCaptureOpaque) -> bool;
     // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
     // needed on the Rust side -- lock/unlock calls are driven entirely by
     // the Enter/Leave trampoline, which doesn't need to query lock state.
@@ -928,6 +929,13 @@ mod capture {
         warp_y: f64,  // Warp center Y
         last_x: i32,  // Last reported cursor X (for delta calculation)
         last_y: i32,  // Last reported cursor Y
+        /// BTN_LEFT events still expected back from our own activation click
+        /// (press + release). They land on the strip after capture has
+        /// started, and would otherwise be forwarded as a real click on the
+        /// peer. Only honored until `swallow_until`, so a click the
+        /// compositor dropped can't eat a later real one.
+        swallow_clicks: u8,
+        swallow_until: Option<std::time::Instant>,
     }
 
     impl Default for CaptureState {
@@ -938,6 +946,8 @@ mod capture {
                 warp_y: 0.0,
                 last_x: 0,
                 last_y: 0,
+                swallow_clicks: 0,
+                swallow_until: None,
             }
         }
     }
@@ -953,50 +963,71 @@ mod capture {
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
 
-    /// Synthesize one BTN_LEFT click via a throwaway `/dev/uinput` device.
-    /// See the call site in `edge_capture_trampoline` for why this exists
-    /// and why it has to run exactly there. A brand-new uinput device needs
-    /// REL_X/REL_Y declared alongside the button or libinput may not
-    /// classify it as a pointer and could ignore the click.
-    ///
-    /// Originally fired at most once per process (`std::sync::Once`), on
-    /// the theory that KWin keeps a surface activated for the rest of the
-    /// session once it's seen one real click. Live testing falsified that:
-    /// rapid Enter/Leave cycles (tapping the edge repeatedly, which is
-    /// exactly what overshooting the capture strip during ordinary mouse
-    /// motion produces) showed most later Enters still landing with
-    /// `lock_active=0` -- KWin's per-surface activation apparently doesn't
-    /// survive every Leave, so re-priming needs to happen on every Enter
-    /// where the lock isn't already confirmed, not just the first ever.
+    const BTN_LEFT: u32 = 0x110;
+
+    /// How long after a synthetic click its press/release may still arrive
+    /// back at our surface; see `CaptureState::swallow_clicks`.
+    const PRIME_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The uinput device the activation click is sent through. It must
+    /// exist well before it's used: a device created and clicked within the
+    /// same few milliseconds (as this used to do) has its events dropped
+    /// because the compositor hasn't registered it yet -- live logs showed
+    /// the synthetic click never once restoring keyboard focus, while a
+    /// real click at the same point always did.
     #[cfg(target_os = "linux")]
-    fn prime_pointer_activation() {
-        if let Err(e) = try_prime_pointer_activation() {
-            warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
+    static PRIMER: Mutex<Option<evdev::uinput::VirtualDevice>> = Mutex::new(None);
+
+    #[cfg(target_os = "linux")]
+    fn init_primer_device() {
+        let mut primer = PRIMER.lock().unwrap();
+        if primer.is_some() {
+            return;
+        }
+        match build_primer_device() {
+            Ok(device) => *primer = Some(device),
+            Err(e) => warn!("failed to create uinput pointer-lock activation device: {e}"),
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn try_prime_pointer_activation() -> anyhow::Result<()> {
+    fn build_primer_device() -> anyhow::Result<evdev::uinput::VirtualDevice> {
         use evdev::uinput::VirtualDeviceBuilder;
-        use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
+        use evdev::{AttributeSet, Key, RelativeAxisType};
 
+        // REL_X/REL_Y alongside the button, or libinput may not classify
+        // the device as a pointer and ignore the click.
         let mut buttons = AttributeSet::<Key>::new();
-        buttons.insert(Key::new(0x110)); // BTN_LEFT
+        buttons.insert(Key::new(BTN_LEFT as u16));
         let mut axes = AttributeSet::<RelativeAxisType>::new();
         axes.insert(RelativeAxisType::REL_X);
         axes.insert(RelativeAxisType::REL_Y);
 
-        let mut device = VirtualDeviceBuilder::new()?
+        Ok(VirtualDeviceBuilder::new()?
             .name("AetherFlow pointer-lock activation primer")
             .with_keys(&buttons)?
             .with_relative_axes(&axes)?
-            .build()?;
-
-        device.emit(&[InputEvent::new(EventType::KEY, 0x110, 1)])?;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        device.emit(&[InputEvent::new(EventType::KEY, 0x110, 0)])?;
-        Ok(())
+            .build()?)
     }
+
+    /// Click the capture strip so KWin gives it keyboard focus, which it
+    /// requires before granting the pointer lock. See the call site in
+    /// `edge_capture_trampoline`.
+    #[cfg(target_os = "linux")]
+    fn prime_pointer_activation() {
+        use evdev::{EventType, InputEvent};
+        let mut primer = PRIMER.lock().unwrap();
+        let Some(device) = primer.as_mut() else {
+            return;
+        };
+        let mut click = |value| device.emit(&[InputEvent::new(EventType::KEY, BTN_LEFT as u16, value)]);
+        if let Err(e) = click(1).and_then(|_| click(0)) {
+            warn!("failed to synthesize pointer-lock activation click via uinput: {e}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn init_primer_device() {}
 
     #[cfg(not(target_os = "linux"))]
     fn prime_pointer_activation() {}
@@ -1041,12 +1072,18 @@ mod capture {
             // Only needed on compositors that lack the wlroots
             // virtual-pointer protocol (the same KWin-shaped case that
             // already needs the uinput injection fallback) -- Hyprland
-            // grants the lock without this. Re-primed on every real Enter,
-            // not just the first one ever: KWin's per-surface activation
-            // does not reliably survive a Leave, so tapping the edge
-            // repeatedly (ordinary overshoot during real mouse motion)
-            // needs a fresh click each time, not just once per process.
-            if unsafe { !aether_wayland_has_virtual_pointer(cb_ctx.ctx) } {
+            // grants the lock without this. What KWin actually gates on is
+            // keyboard focus: the strip keeps it until the user clicks
+            // another window, so only click when it has been lost.
+            if unsafe {
+                !aether_wayland_has_virtual_pointer(cb_ctx.ctx)
+                    && !aether_edge_capture_has_keyboard_focus(ec)
+            } {
+                {
+                    let mut cap_state = cb_ctx.state.lock().unwrap();
+                    cap_state.swallow_clicks = 2;
+                    cap_state.swallow_until = Some(std::time::Instant::now() + PRIME_CLICK_WINDOW);
+                }
                 prime_pointer_activation();
             }
 
@@ -1147,9 +1184,17 @@ mod capture {
         let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
 
         // Only forward button events if captured.
-        let cap_state = cb_ctx.state.lock().unwrap();
+        let mut cap_state = cb_ctx.state.lock().unwrap();
         if !cap_state.entered {
             return; // Not captured — ignore button events.
+        }
+
+        if button == BTN_LEFT && cap_state.swallow_clicks > 0 {
+            if cap_state.swallow_until.is_some_and(|t| std::time::Instant::now() < t) {
+                cap_state.swallow_clicks -= 1;
+                return; // our own activation click, not the user's
+            }
+            cap_state.swallow_clicks = 0;
         }
 
         let platform_button = evdev_button_to_platform(button);
@@ -1300,6 +1345,10 @@ mod capture {
                 // Build the real virtual desktop layout now that we have a
                 // live ctx -- logged once at startup so multi-monitor
                 // detection is verifiable from the logs, not just trusted.
+                if unsafe { !aether_wayland_has_virtual_pointer(ctx) } {
+                    init_primer_device();
+                }
+
                 let layout = VirtualDesktopLayout::build(ctx);
                 for m in &layout.monitors {
                     info!(

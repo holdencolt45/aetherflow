@@ -200,6 +200,7 @@ bool aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx 
     aether_relative_motion_callback motion_cb, void *user_data);
 void aether_edge_capture_unlock_pointer(struct edge_capture *ec);
 bool aether_edge_capture_is_locked(const struct edge_capture *ec);
+bool aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec);
 
 // Pump the Wayland event queue once (blocking until at least one event
 // batch is processed). Callers should run this in a dedicated thread/loop.

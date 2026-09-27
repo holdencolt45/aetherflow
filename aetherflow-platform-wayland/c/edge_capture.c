@@ -110,6 +110,9 @@ struct edge_capture {
     void *key_user_data;
     aether_modifiers_callback modifiers_callback;
     void *modifiers_user_data;
+    /* KWin only activates the pointer lock while this surface holds
+     * keyboard focus -- see aether_edge_capture_has_keyboard_focus(). */
+    bool kbd_focus;
 
     /* User data cookie */
     void *user_data;
@@ -510,8 +513,9 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
      *
      * EXCLUSIVE was tried here as an experiment to see if KWin needed
      * stronger focus than on-demand eligibility to confirm the lock
-     * promptly -- it didn't help (KWin still needed a genuine pointer
-     * click, see prime_pointer_activation_once() in the Rust capture code),
+     * promptly -- it didn't help (KWin still needed a pointer click, see
+     * prime_pointer_activation() in the Rust capture code; switching to
+     * EXCLUSIVE only while capturing was also tried and didn't help),
      * and EXCLUSIVE has a real downside ON_DEMAND doesn't: it can steal
      * keyboard focus just from hovering near the edge, without ever
      * intending to cross. Back to ON_DEMAND. */
@@ -557,12 +561,20 @@ handle_keyboard_keymap(void *data, struct wl_keyboard *kb,
 static void
 handle_keyboard_enter(void *data, struct wl_keyboard *kb, uint32_t serial,
     struct wl_surface *surface, struct wl_array *keys)
-{ (void)data; (void)kb; (void)serial; (void)surface; (void)keys; }
+{
+    (void)kb; (void)serial; (void)keys;
+    struct edge_capture *ec = data;
+    if (ec && surface == ec->surface) ec->kbd_focus = true;
+}
 
 static void
 handle_keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial,
     struct wl_surface *surface)
-{ (void)data; (void)kb; (void)serial; (void)surface; }
+{
+    (void)kb; (void)serial;
+    struct edge_capture *ec = data;
+    if (ec && surface == ec->surface) ec->kbd_focus = false;
+}
 
 static void
 handle_keyboard_key(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -834,6 +846,12 @@ bool
 aether_edge_capture_is_locked(const struct edge_capture *ec)
 {
     return ec && ec->lock_active;
+}
+
+bool
+aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec)
+{
+    return ec && ec->kbd_focus;
 }
 
 /* ——————————————————————————————————————————————————————— */
