@@ -35,7 +35,19 @@ use tracing::info;
 use tracing::warn;
 
 // ============================================================================
-// INJECTION MODULE — unchanged from original
+// ENTRY GEOMETRY — platform-independent so it is testable off a Mac
+// ============================================================================
+
+/// Where the pointer lands when control arrives, and when a push back over
+/// that edge hands control back. The geometry is shared with the Linux
+/// uinput client. Coordinates are CoreGraphics global display space (origin
+/// top-left of the main display, y down). Host edge codes are the wire's:
+/// 0=Right, 1=Left, 2=Top, 3=Bottom on the *host*.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) use aetherflow_platform::entry;
+
+// ============================================================================
+// INJECTION MODULE
 // ============================================================================
 
 #[cfg(target_os = "macos")]
@@ -47,7 +59,6 @@ mod mac {
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
     use std::collections::HashSet;
-    use std::sync::Mutex;
 
     /// Raw CGEventField IDs not exposed as named constants by the
     /// `core-graphics` crate's `EventField` struct (it only defines one).
@@ -81,20 +92,101 @@ mod mac {
         Ok(event.location())
     }
 
-    pub(super) fn post_move_rel(dx: i32, dy: i32) -> Result<()> {
-        let source = event_source()?;
-        let current = current_mouse_location()?;
-        let target = CGPoint::new(current.x + dx as f64, current.y + dy as f64);
+    /// Every active display's bounds in global coordinates.
+    pub(super) fn displays() -> Result<Vec<crate::entry::Rect>> {
+        use core_graphics::display::CGDisplay;
+        let ids = CGDisplay::active_displays()
+            .map_err(|e| anyhow::anyhow!("failed to list displays: CGError {e}"))?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                let b = CGDisplay::new(id).bounds();
+                crate::entry::Rect { x: b.origin.x, y: b.origin.y, w: b.size.width, h: b.size.height }
+            })
+            .collect())
+    }
 
-        let event = CGEvent::new_mouse_event(source, CGEventType::MouseMoved, target, CGMouseButton::Left)
+    /// Moves the cursor to `target`. `dx`/`dy` fill the relative-motion
+    /// fields, matching what a genuine HID mouse-moved event carries --
+    /// some apps (games, drawing tools) read these instead of / in
+    /// addition to absolute position.
+    ///
+    /// With a button held this must be a drag event, or apps see a hover
+    /// and nothing drags.
+    pub(super) fn post_move_to(target: CGPoint, dx: i32, dy: i32, held: Option<MouseButton>) -> Result<()> {
+        let source = event_source()?;
+        let (event_type, cg_button) = match held {
+            None => (CGEventType::MouseMoved, CGMouseButton::Left),
+            Some(MouseButton::Left) => (CGEventType::LeftMouseDragged, CGMouseButton::Left),
+            Some(MouseButton::Right) => (CGEventType::RightMouseDragged, CGMouseButton::Right),
+            Some(_) => (CGEventType::OtherMouseDragged, CGMouseButton::Center),
+        };
+        let event = CGEvent::new_mouse_event(source, event_type, target, cg_button)
             .map_err(|_| anyhow::anyhow!("failed to create mouse-move CGEvent"))?;
-        // Real relative-motion delta fields, matching what a genuine HID
-        // mouse-moved event carries -- some apps (games, drawing tools)
-        // read these instead of / in addition to absolute position.
         event.set_integer_value_field(FIELD_MOUSE_EVENT_DELTA_X, dx as i64);
         event.set_integer_value_field(FIELD_MOUSE_EVENT_DELTA_Y, dy as i64);
         event.post(CGEventTapLocation::HID);
         Ok(())
+    }
+
+    // A posted Caps Lock key event does not toggle the lock on macOS; the
+    // HID system's lock state has to be set directly.
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn IOServiceGetMatchingService(main_port: u32, matching: *mut std::ffi::c_void) -> u32;
+        fn IOServiceOpen(service: u32, owning_task: u32, kind: u32, connect: *mut u32) -> i32;
+        fn IOServiceClose(connect: u32) -> i32;
+        fn IOObjectRelease(object: u32) -> i32;
+        fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
+        fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+    }
+    extern "C" {
+        static mach_task_self_: u32;
+    }
+    const K_IO_HID_PARAM_CONNECT_TYPE: u32 = 1;
+    const K_IO_HID_CAPS_LOCK_STATE: i32 = 1;
+
+    /// Runs `f` with a connection to IOHIDSystem.
+    fn with_hid_system<T>(f: impl FnOnce(u32) -> Result<T>) -> Result<T> {
+        unsafe {
+            // IOServiceGetMatchingService consumes the dictionary.
+            let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+            let service = IOServiceGetMatchingService(0, matching);
+            if service == 0 {
+                anyhow::bail!("IOHIDSystem service not found");
+            }
+            let mut connect = 0u32;
+            let kr = IOServiceOpen(service, mach_task_self_, K_IO_HID_PARAM_CONNECT_TYPE, &mut connect);
+            IOObjectRelease(service);
+            if kr != 0 {
+                anyhow::bail!("IOServiceOpen(IOHIDSystem) failed: {kr:#x}");
+            }
+            let result = f(connect);
+            IOServiceClose(connect);
+            result
+        }
+    }
+
+    pub(super) fn caps_lock() -> Result<bool> {
+        with_hid_system(|connect| {
+            let mut on = false;
+            let kr = unsafe { IOHIDGetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, &mut on) };
+            if kr != 0 {
+                anyhow::bail!("IOHIDGetModifierLockState failed: {kr:#x}");
+            }
+            Ok(on)
+        })
+    }
+
+    pub(super) fn set_caps_lock(on: bool) -> Result<()> {
+        with_hid_system(|connect| {
+            let kr = unsafe { IOHIDSetModifierLockState(connect, K_IO_HID_CAPS_LOCK_STATE, on) };
+            if kr != 0 {
+                anyhow::bail!("IOHIDSetModifierLockState failed: {kr:#x}");
+            }
+            Ok(())
+        })
     }
 
     fn cg_button_and_types(button: MouseButton) -> (CGMouseButton, CGEventType, CGEventType, Option<i64>) {
@@ -159,83 +251,164 @@ mod mac {
         Ok(())
     }
 
-    /// Tracks currently-held keys/buttons in the Rust layer (CoreGraphics
-    /// itself is stateless per-event) so `release_all()` can send the
-    /// matching up-events for anything still held -- mirrors the same
-    /// design decision already made for the Wayland injector.
-    #[derive(Default)]
-    pub(super) struct HeldState {
-        pub keys: Mutex<HashSet<u32>>,
-        pub buttons: Mutex<HashSet<MouseButton>>,
+    /// HID usage for Caps Lock.
+    const HID_CAPS_LOCK: u32 = 0x39;
+
+    /// Everything the injector tracks between commands. CoreGraphics is
+    /// stateless per event, so held keys/buttons live here for
+    /// `release_all()`, alongside the entry edge being watched for a
+    /// return and the motion scale set on entry.
+    pub(super) struct Client {
+        keys: HashSet<u32>,
+        buttons: HashSet<MouseButton>,
+        entry: Option<crate::entry::EntryTrack>,
+        scale: f64,
+        rem_x: f64,
+        rem_y: f64,
+        return_tx: mpsc::UnboundedSender<i32>,
+    }
+
+    impl Client {
+        pub(super) fn new(return_tx: mpsc::UnboundedSender<i32>) -> Self {
+            Self {
+                keys: HashSet::new(),
+                buttons: HashSet::new(),
+                entry: None,
+                scale: 1.0,
+                rem_x: 0.0,
+                rem_y: 0.0,
+                return_tx,
+            }
+        }
+
+        pub(super) fn handle(&mut self, cmd: &InjectCmd) -> Result<()> {
+            match *cmd {
+                InjectCmd::MoveRel { dx, dy } => self.move_rel(dx, dy),
+                InjectCmd::MouseButton { button, state } => {
+                    post_mouse_button(button, state)?;
+                    if matches!(state, MouseButtonState::Pressed) {
+                        self.buttons.insert(button);
+                    } else {
+                        self.buttons.remove(&button);
+                    }
+                    Ok(())
+                }
+                InjectCmd::Scroll { dx, dy } => post_scroll(dx, dy),
+                InjectCmd::Key { hid_usage: HID_CAPS_LOCK, state } => {
+                    // The posted key would not change the lock. Hosts that
+                    // also send Modifiers follow up with the absolute state.
+                    if matches!(state, KeyState::Pressed) {
+                        set_caps_lock(!caps_lock()?)?;
+                    }
+                    Ok(())
+                }
+                InjectCmd::Key { hid_usage, state } => {
+                    post_key(hid_usage, state)?;
+                    if matches!(state, KeyState::Pressed) {
+                        self.keys.insert(hid_usage);
+                    } else {
+                        self.keys.remove(&hid_usage);
+                    }
+                    Ok(())
+                }
+                InjectCmd::ReleaseAll => {
+                    self.entry = None;
+                    self.release_held();
+                    Ok(())
+                }
+                InjectCmd::EnterAt { along_bp, host_edge, host_w, host_h } => {
+                    self.enter_at(along_bp, host_edge, host_w, host_h)
+                }
+                InjectCmd::SetCapsLock(on) => {
+                    if caps_lock()? != on {
+                        set_caps_lock(on)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn release_held(&mut self) {
+            for k in self.keys.drain() {
+                let _ = post_key(k, KeyState::Released);
+            }
+            for b in self.buttons.drain() {
+                let _ = post_mouse_button(b, MouseButtonState::Released);
+            }
+        }
+
+        fn move_rel(&mut self, dx: i32, dy: i32) -> Result<()> {
+            let sx = dx as f64 * self.scale + self.rem_x;
+            let sy = dy as f64 * self.scale + self.rem_y;
+            let (ox, oy) = (sx.trunc(), sy.trunc());
+            self.rem_x = sx - ox;
+            self.rem_y = sy - oy;
+            if ox == 0.0 && oy == 0.0 {
+                return Ok(());
+            }
+            let current = current_mouse_location()?;
+            let target = CGPoint::new(current.x + ox, current.y + oy);
+            if let Some(along_bp) = self.entry.and_then(|t| t.returned(target.x, target.y)) {
+                // Pushed back over the entry edge: hand control back, and
+                // release anything held since the host stops sending.
+                self.entry = None;
+                self.release_held();
+                let _ = self.return_tx.send(along_bp);
+                info!(along_bp, "pointer pushed back over entry edge, returning control");
+                return Ok(());
+            }
+            post_move_to(target, ox as i32, oy as i32, self.buttons.iter().next().copied())
+        }
+
+        fn enter_at(&mut self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
+            let displays = displays()?;
+            let display = crate::entry::entry_display(&displays, host_edge)
+                .ok_or_else(|| anyhow::anyhow!("no displays to place the entry cursor on"))?;
+            let bounds = crate::entry::bounding_box(&displays).expect("displays is non-empty");
+            let (x, y) = crate::entry::entry_point(display, along_bp, host_edge);
+            self.scale = crate::entry::motion_scale(display, host_edge, host_w, host_h);
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            self.entry = Some(crate::entry::EntryTrack { host_edge, display, bounds });
+            post_move_to(CGPoint::new(x, y), 0, 0, None)?;
+            info!(x, y, along_bp, host_edge, host_w, host_h, scale = self.scale, "warped pointer to entry edge");
+            Ok(())
+        }
     }
 }
 
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum InjectCmd {
     MoveRel { dx: i32, dy: i32 },
     MouseButton { button: MouseButton, state: MouseButtonState },
     Scroll { dx: i32, dy: i32 },
     Key { hid_usage: u32, state: KeyState },
     ReleaseAll,
+    EnterAt { along_bp: i32, host_edge: i32, host_w: i32, host_h: i32 },
+    SetCapsLock(bool),
 }
 
 pub struct MacOSInjector {
     cmd_tx: mpsc::UnboundedSender<InjectCmd>,
+    return_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<i32>>>,
 }
 
 impl MacOSInjector {
     pub fn new() -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InjectCmd>();
+        let (return_tx, return_rx) = mpsc::unbounded_channel::<i32>();
 
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
-            let held = std::sync::Arc::new(mac::HeldState::default());
+            let mut client = mac::Client::new(return_tx);
+            #[cfg(not(target_os = "macos"))]
+            drop(return_tx);
 
             while let Some(cmd) = cmd_rx.recv().await {
                 #[cfg(target_os = "macos")]
-                {
-                    let result = match &cmd {
-                        InjectCmd::MoveRel { dx, dy } => mac::post_move_rel(*dx, *dy),
-                        InjectCmd::MouseButton { button, state } => {
-                            let r = mac::post_mouse_button(*button, *state);
-                            if r.is_ok() {
-                                let mut held_buttons = held.buttons.lock().unwrap();
-                                if matches!(state, MouseButtonState::Pressed) {
-                                    held_buttons.insert(*button);
-                                } else {
-                                    held_buttons.remove(button);
-                                }
-                            }
-                            r
-                        }
-                        InjectCmd::Scroll { dx, dy } => mac::post_scroll(*dx, *dy),
-                        InjectCmd::Key { hid_usage, state } => {
-                            let r = mac::post_key(*hid_usage, *state);
-                            if r.is_ok() {
-                                let mut held_keys = held.keys.lock().unwrap();
-                                if matches!(state, KeyState::Pressed) {
-                                    held_keys.insert(*hid_usage);
-                                } else {
-                                    held_keys.remove(hid_usage);
-                                }
-                            }
-                            r
-                        }
-                        InjectCmd::ReleaseAll => {
-                            let keys: Vec<u32> = held.keys.lock().unwrap().drain().collect();
-                            let buttons: Vec<MouseButton> = held.buttons.lock().unwrap().drain().collect();
-                            for k in keys {
-                                let _ = mac::post_key(k, KeyState::Released);
-                            }
-                            for b in buttons {
-                                let _ = mac::post_mouse_button(b, MouseButtonState::Released);
-                            }
-                            Ok(())
-                        }
-                    };
-                    if let Err(e) = result {
-                        warn!("MacOSInjector: {e}");
-                    }
+                if let Err(e) = client.handle(&cmd) {
+                    warn!("MacOSInjector: {e}");
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -244,7 +417,10 @@ impl MacOSInjector {
             }
         });
 
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            return_rx: std::sync::Mutex::new(Some(return_rx)),
+        }
     }
 }
 
@@ -280,6 +456,21 @@ impl InputInject for MacOSInjector {
         self.cmd_tx.send(InjectCmd::ReleaseAll)?;
         Ok(())
     }
+
+    async fn enter_at(&self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
+        self.cmd_tx.send(InjectCmd::EnterAt { along_bp, host_edge, host_w, host_h })?;
+        Ok(())
+    }
+
+    fn take_return_events(&self) -> Option<mpsc::UnboundedReceiver<i32>> {
+        self.return_rx.lock().unwrap().take()
+    }
+
+    /// Caps Lock follows the host. A Mac has no Num Lock: its keypad
+    /// always types digits.
+    fn set_locked_modifiers(&self, _num_lock: bool, caps_lock: bool) {
+        let _ = self.cmd_tx.send(InjectCmd::SetCapsLock(caps_lock));
+    }
 }
 
 // ============================================================================
@@ -299,7 +490,7 @@ mod capture {
     use core_foundation::runloop::{CFRunLoop, CFRunLoopRunResult};
     use foreign_types_shared::ForeignType;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     // Not wrapped by the `core-graphics` crate -- declared directly against
     // the CoreGraphics framework (already linked transitively via
@@ -1035,6 +1226,14 @@ mod capture {
         }
     }
 
+    const CAPS_LOCK_KEYCODE: u16 = 0x39;
+    const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000; // kCGEventFlagMaskAlphaShift
+
+    /// A Mac keypad always types digits, so Num Lock is reported on.
+    fn locked_modifiers(flags: u64) -> CaptureEvent {
+        CaptureEvent::Modifiers { num_lock: true, caps_lock: flags & FLAG_ALPHA_SHIFT != 0 }
+    }
+
     /// Left Shift, Right Shift, Control, Option, Command. `bit` is our
     /// tracking bit; `flag` is the CGEvent flag those keys share.
     fn modifier_info(keycode: u16) -> Option<(u32, u64, u16)> {
@@ -1186,7 +1385,11 @@ mod capture {
                             .get_integer_value_field(super::mac::FIELD_KEYBOARD_EVENT_KEYCODE)
                             as u16;
                         let flags = event.get_flags().bits();
-                        if let Some((hid, flag, bit)) = modifier_info(mac_keycode) {
+                        if mac_keycode == CAPS_LOCK_KEYCODE {
+                            // Caps Lock is a lock, not a held key. Send the
+                            // state it landed in, not a press.
+                            let _ = tx_for_cb.send(locked_modifiers(flags));
+                        } else if let Some((hid, flag, bit)) = modifier_info(mac_keycode) {
                             // `==` binds tighter than `&`. Without the
                             // parentheses this is `mod_down & false`, so
                             // every modifier was sent as a release.
@@ -1413,6 +1616,7 @@ mod capture {
                                 host_w: screen.width as i32,
                                 host_h: screen.height as i32,
                             });
+                            let _ = tx_for_cb.send(locked_modifiers(flags));
                             info!(screen = current_screen_idx, along, "entered capture mode (true outer edge)");
                         }
                         return cap_state.entered;
@@ -1591,6 +1795,7 @@ mod capture {
             );
             let _ = restore_cursor(hides, back);
         }
+        drop(cap_state);
 
         Ok(())
     }
