@@ -161,6 +161,7 @@ pub trait Clipboard: Send + Sync {
     async fn write(&self, mime: &str, data: &[u8]) -> Result<()>;
 }
 
+pub mod entry;
 pub mod keyboard_layout;
 pub mod keycodes;
 pub mod stub;

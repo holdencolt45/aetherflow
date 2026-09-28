@@ -569,6 +569,29 @@ impl WaylandInjector {
         }
     }
 
+    /// Current monitors in logical layout coordinates. For an injector
+    /// that places the pointer itself but has no compositor connection of
+    /// its own (uinput).
+    pub fn monitor_rects(&self) -> Vec<aetherflow_platform::entry::Rect> {
+        const MAX_MONITORS: usize = 16;
+        let state = self.state.lock().unwrap();
+        if state.ctx.is_null() {
+            return Vec::new();
+        }
+        let mut raw: [AetherMonitorInfoRaw; MAX_MONITORS] = unsafe { std::mem::zeroed() };
+        let count = unsafe { aether_wayland_get_monitors(state.ctx, raw.as_mut_ptr(), MAX_MONITORS as i32) };
+        raw[..count.max(0) as usize]
+            .iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| aetherflow_platform::entry::Rect {
+                x: m.x as f64,
+                y: m.y as f64,
+                w: m.width as f64,
+                h: m.height as f64,
+            })
+            .collect()
+    }
+
     fn upload_layout(&self, layout: &str) -> bool {
         let (base, variant) = match aetherflow_platform::keyboard_layout::split_owned(layout) {
             Some(pair) => pair,

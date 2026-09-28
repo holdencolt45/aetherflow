@@ -281,7 +281,8 @@ pub fn build_session_role(
             // Hyprland has both protocols. Keep that path, including Mac
             // pointer-acceleration flattening and the number-pad lock.
             // uinput is only for a compositor that has neither -- it does
-            // not lock NumLock and does not warp.
+            // not lock NumLock. It still reads the monitor layout through
+            // this connection to place the pointer.
             let force_uinput = std::env::var("AETHERFLOW_FORCE_UINPUT").is_ok();
             if !force_uinput && injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
                 injector.set_flatten_mac_accel(flatten_mac_accel);
@@ -294,7 +295,8 @@ pub fn build_session_role(
                     "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
                 );
                 let uinput = aetherflow_platform_uinput::UinputInjector::new()
-                    .context("no compositor input protocols, and /dev/uinput is unavailable")?;
+                    .context("no compositor input protocols, and /dev/uinput is unavailable")?
+                    .with_monitors(Box::new(move || injector.monitor_rects()));
                 Ok(SessionRole::Client {
                     injector: Arc::new(uinput),
                 })
