@@ -1,6 +1,6 @@
 //! Windows platform driver: real `SendInput`-based mouse/keyboard
 //! injection, `WH_MOUSE_LL`-hook-based edge capture (see `capture.rs`),
-//! and clipboard (still a stub -- see the TODO markers). Verified to
+//! and a plain-text Win32 clipboard (see `clipboard.rs`). Verified to
 //! actually compile, link, and run on a real Windows 11 VM using the
 //! `x86_64-pc-windows-msvc` target (Visual Studio Build Tools' C++
 //! workload) -- the `x86_64-pc-windows-gnu`/MinGW target was tried first

@@ -162,7 +162,7 @@ pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
         },
         Detected::One(Desktop::Gnome) => Decision::Refuse {
             detected,
-            reason: "GNOME needs the Remote Desktop and Input Capture portals. That driver is not written. The Hyprland driver was not installed.".into(),
+            reason: "GNOME has not been tested. Its pieces exist -- the InputCapture portal host and the /dev/uinput client -- but have never run on GNOME. The Hyprland driver was not installed.".into(),
         },
         Detected::One(Desktop::Cosmic) => Decision::Refuse {
             detected,
