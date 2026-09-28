@@ -258,18 +258,22 @@ pub fn build_session_role(
             // capture + pointer lock needs; KWin (KDE Plasma) does not, so
             // fall back to the freedesktop InputCapture portal instead
             // (see aetherflow-platform-portal).
-            let can_use_wayland_capture = WaylandInjector::connect()
-                .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
-                .unwrap_or(false);
+            // Hyprland 0.55+ grants a pointer lock to a layer surface but
+            // never enforces it (only windows are locked), so the edge
+            // strip loses the pointer half a second after each crossing.
+            // Its portal does InputCapture, so use that there.
+            let force_portal = std::env::var_os("AETHERFLOW_FORCE_PORTAL").is_some()
+                || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+            let can_use_wayland_capture = !force_portal
+                && WaylandInjector::connect()
+                    .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
+                    .unwrap_or(false);
             if can_use_wayland_capture {
                 Ok(SessionRole::Host {
                     capture: Arc::new(WaylandCapture::with_edge(edge)),
                 })
             } else {
-                tracing::warn!(
-                    "compositor lacks layer-shell/pointer-constraints protocols; \
-                     capturing via the freedesktop InputCapture portal"
-                );
+                tracing::info!("capturing via the freedesktop InputCapture portal");
                 Ok(SessionRole::Host {
                     capture: Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge)),
                 })
