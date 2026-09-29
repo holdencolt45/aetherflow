@@ -2,10 +2,8 @@ AETHERFLOW ICON SET
 ===================
 
 macOS/
-  Aetherflow-color.icns / -mono.icns   Drop-in app icons (16-1024, simplified art at 16/32)
-  *.iconset/                           For Xcode asset catalogs or `iconutil -c icns`
-  Aetherflow-*.png                     1024px masters (Apple icon grid: 824px squircle)
-  MenuBar/AetherflowTemplate*.png|pdf  Menu bar icon. Keep "Template" in the name (or set
+  Aetherflow-color.icns                Drop-in app icon (16-1024, simplified art at 16/32)
+  MenuBar/AetherflowTemplate@2x.png    Menu bar icon. Keep "Template" in the name (or set
                                        isTemplate = true) and macOS tints it for light/dark.
 
 Windows/
@@ -20,5 +18,5 @@ Linux/
   hicolor/symbolic/apps/aetherflow-symbolic.svg   Tray/panel icon (GNOME/KDE recolor it)
   aetherflow.desktop                   Launcher entry (Icon=aetherflow)
 
-Source/
-  2048px transparent 3D renders + editable SVG glyphs
+The 2048px renders, SVG glyphs, iconsets and 1024px masters these were made from
+are kept out of the repo. Only what a build or installer uses is here.

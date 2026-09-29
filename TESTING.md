@@ -51,9 +51,9 @@ something; if an item is done, move it into the table above.
 - **Hyprland regression** is not reported upstream
   (`CInputManager::isConstrained` ignores non-window surfaces since 0.55).
 - **Shared folder sync** is lightly exercised across real machines.
-- **Arch/systemd packaging** (`packaging/arch`, `packaging/systemd`) is an
-  unfilled template, not maintained; the Rust installer
-  (`aetherflow-install`) is the supported install path.
+- **No distro packages.** The Arch, systemd and Homebrew templates were
+  unfinished and are removed; the Rust installer (`aetherflow-install`) and
+  `packaging/macos/install-app.sh` are the supported install paths.
 - **Arrangement is drawn but not yet per display (issue #3).** Both sides
   send their displays in `Hello` and the view draws the peer's real displays
   at one scale. The host owns the arrangement: it sends its edge in `Hello`
