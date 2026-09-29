@@ -54,6 +54,10 @@ something; if an item is done, move it into the table above.
 - **Arch/systemd packaging** (`packaging/arch`, `packaging/systemd`) is an
   unfilled template, not maintained; the Rust installer
   (`aetherflow-install`) is the supported install path.
+- **Arrangement shows one box for the other computer.** The view draws this
+  machine's displays but the peer as a single placeholder, because `Hello`
+  carries only one width and height. It should show every display on both
+  machines and let the user place them (issue #3).
 - **No automated end-to-end test** (two processes, simulated network);
   input capture/injection has only been verified by hand.
 
