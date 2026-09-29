@@ -321,6 +321,7 @@ async fn main() -> Result<()> {
                         stream_id: 0,
                         platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
+                        displays: aetherflow::displays::to_wire(&aetherflow::displays::detect()),
                     })),
                 })
                 .await?;

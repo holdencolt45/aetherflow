@@ -5,7 +5,7 @@ use crate::codec::AetherCodec;
 use crate::session::{run_session, ExternalBridge, SessionRole};
 use anyhow::Result;
 use aetherflow_platform::Clipboard;
-use aetherflow_proto::v1::{envelope::Msg, Envelope, Hello};
+use aetherflow_proto::v1::{envelope::Msg, Display, Envelope, Hello};
 use futures::StreamExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -63,6 +63,10 @@ pub struct AetherServer {
     choose_layout: fn(&str) -> String,
     /// Called with the peer's screen name once its Hello arrives.
     on_peer: Option<Box<dyn FnOnce(String) + Send>>,
+    /// Our displays, sent in our Hello.
+    displays: Vec<Display>,
+    /// Called with the peer's displays once its Hello arrives.
+    on_peer_displays: Option<Box<dyn FnOnce(Vec<Display>) + Send>>,
 }
 
 impl AetherServer {
@@ -86,7 +90,21 @@ impl AetherServer {
             keyboard_layout,
             choose_layout,
             on_peer: None,
+            displays: Vec::new(),
+            on_peer_displays: None,
         }
+    }
+
+    /// The displays to tell the peer about in our Hello.
+    pub fn with_displays(mut self, displays: Vec<Display>) -> Self {
+        self.displays = displays;
+        self
+    }
+
+    /// Report the peer's displays (empty from an older peer).
+    pub fn on_peer_displays(mut self, f: impl FnOnce(Vec<Display>) + Send + 'static) -> Self {
+        self.on_peer_displays = Some(Box::new(f));
+        self
     }
 
     /// Report the connected peer's screen name (for a status display).
@@ -131,6 +149,7 @@ impl AetherServer {
                 &self.acceptor,
                 &self.screen_name,
                 &self.keyboard_layout,
+                &self.displays,
             );
             let (peer, hello) = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -147,6 +166,7 @@ impl AetherServer {
                 },
             };
 
+            let peer_displays = hello.as_ref().map(|h| h.displays.clone()).unwrap_or_default();
             let peer_name = hello
                 .as_ref()
                 .map(|h| h.screen_name.clone())
@@ -166,6 +186,9 @@ impl AetherServer {
             }
 
             info!("Handshake complete, starting session relay...");
+            if let Some(f) = self.on_peer_displays.take() {
+                f(peer_displays);
+            }
             if let Some(f) = self.on_peer.take() {
                 f(peer_name);
             }
@@ -185,6 +208,7 @@ impl AetherServer {
         acceptor: &TlsAcceptor,
         screen_name: &str,
         keyboard_layout: &str,
+        displays: &[Display],
     ) -> Result<(Peer<tokio_rustls::server::TlsStream<TcpStream>>, Option<Hello>)> {
         use futures::SinkExt;
 
@@ -203,6 +227,7 @@ impl AetherServer {
                     stream_id: 0,
                     platform: crate::session::local_platform().into(),
                     keyboard_layout: keyboard_layout.to_string(),
+                    displays: displays.to_vec(),
                 })),
             })
             .await?;
@@ -319,6 +344,7 @@ mod tests {
                     stream_id: 0,
                     platform: "linux".into(),
                     keyboard_layout: String::new(),
+                    displays: Vec::new(),
                 })),
             })
             .await

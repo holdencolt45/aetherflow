@@ -54,10 +54,12 @@ something; if an item is done, move it into the table above.
 - **Arch/systemd packaging** (`packaging/arch`, `packaging/systemd`) is an
   unfilled template, not maintained; the Rust installer
   (`aetherflow-install`) is the supported install path.
-- **Arrangement shows one box for the other computer.** The view draws this
-  machine's displays but the peer as a single placeholder, because `Hello`
-  carries only one width and height. It should show every display on both
-  machines and let the user place them (issue #3).
+- **Arrangement is drawn but not yet per display (issue #3).** Both sides
+  send their displays in `Hello` and the view draws the peer's real displays
+  at one scale, so you can see how they sit. Still to do: let each display be
+  placed on its own, and make edge crossing pick the local and remote display
+  from that arrangement (it still uses one edge and a position along it).
+  Windows sends no displays yet.
 - **No automated end-to-end test** (two processes, simulated network);
   input capture/injection has only been verified by hand.
 

@@ -5,6 +5,7 @@
 //! Running `eframe` on a tokio worker stalls the runtime.
 
 pub mod config;
+pub mod displays;
 pub mod layout;
 pub mod service;
 
@@ -116,6 +117,7 @@ pub struct SessionConfig {
 pub struct SessionHandle {
     cancel: CancellationToken,
     phase: watch::Receiver<SessionPhase>,
+    peer_displays: watch::Receiver<Vec<displays::Display>>,
 }
 
 impl SessionHandle {
@@ -125,6 +127,12 @@ impl SessionHandle {
 
     pub fn phase(&self) -> SessionPhase {
         self.phase.borrow().clone()
+    }
+
+    /// The connected computer's displays; empty when not connected or when
+    /// it did not say (an older version).
+    pub fn peer_displays(&self) -> Vec<displays::Display> {
+        self.peer_displays.borrow().clone()
     }
 }
 
@@ -210,12 +218,13 @@ pub fn spawn_session(cfg: SessionConfig, rt: &tokio::runtime::Handle) -> Session
         },
     };
     let (tx, rx) = watch::channel(initial);
+    let (displays_tx, displays_rx) = watch::channel(Vec::new());
     let cancel_task = cancel.clone();
     rt.spawn(async move {
-        let next = supervise(cfg, cancel_task, tx.clone()).await;
+        let next = supervise(cfg, cancel_task, tx.clone(), displays_tx).await;
         let _ = tx.send(next);
     });
-    SessionHandle { cancel, phase: rx }
+    SessionHandle { cancel, phase: rx, peer_displays: displays_rx }
 }
 
 /// Run the session until cancelled. A dropped or refused connection is
@@ -224,11 +233,14 @@ async fn supervise(
     cfg: SessionConfig,
     cancel: CancellationToken,
     phase: watch::Sender<SessionPhase>,
+    peer_displays: watch::Sender<Vec<displays::Display>>,
 ) -> SessionPhase {
     let mut backoff = 1;
     loop {
         let started = std::time::Instant::now();
-        let outcome = run_configured(cfg.clone(), cancel.clone(), phase.clone()).await;
+        let outcome =
+            run_configured(cfg.clone(), cancel.clone(), phase.clone(), peer_displays.clone()).await;
+        let _ = peer_displays.send(Vec::new());
         if cancel.is_cancelled() {
             return SessionPhase::Idle;
         }
@@ -262,8 +274,11 @@ async fn run_configured(
     cfg: SessionConfig,
     cancel: CancellationToken,
     phase: watch::Sender<SessionPhase>,
+    peer_displays: watch::Sender<Vec<displays::Display>>,
 ) -> Result<()> {
     let dir = data_dir().map_err(setup)?;
+    // Read once per connection attempt; both sides tell the other in the Hello.
+    let local_displays = tokio::task::spawn_blocking(displays::detect).await.unwrap_or_default();
     // A Mac host without permission would accept the peer and drop it at
     // once. Wait here instead (retried) with a message saying what to turn on.
     #[cfg(target_os = "macos")]
@@ -308,6 +323,10 @@ async fn run_configured(
                 keyboard_layout,
                 crate::layout::layout_for_client,
             )
+            .with_displays(displays::to_wire(&local_displays))
+            .on_peer_displays(move |wire| {
+                let _ = peer_displays.send(displays::from_wire(&wire));
+            })
             .on_peer({
                 let phase = phase.clone();
                 move |peer| {
@@ -362,6 +381,7 @@ async fn run_configured(
                         hello.platform
                     );
                     session_role.note_peer_platform(&hello.platform);
+                    let _ = peer_displays.send(displays::from_wire(&hello.displays));
                     reported_layout = hello.keyboard_layout;
                 }
             }
@@ -379,6 +399,7 @@ async fn run_configured(
                         stream_id: 0,
                         platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
+                        displays: displays::to_wire(&local_displays),
                     })),
                 })
                 .await?;

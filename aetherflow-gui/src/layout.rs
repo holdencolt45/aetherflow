@@ -6,7 +6,6 @@
 //! rearranged here — moving them in this window would not move the cursor.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,7 +33,7 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 
 /// The last detected layout. Detection shells out (`hyprctl`,
-/// `kscreen-doctor`, `swift` on a Mac -- the last takes seconds), so it
+/// `kscreen-doctor` on Linux), so it
 /// runs on a background thread and repaints when done instead of stalling
 /// the UI thread every refresh.
 fn monitors(ctx: &egui::Context) -> Vec<Monitor> {
@@ -62,10 +61,15 @@ fn monitors(ctx: &egui::Context) -> Vec<Monitor> {
 }
 
 fn detect_monitors() -> Vec<Monitor> {
-    hyprctl_monitors()
-        .or_else(kscreen_monitors)
-        .or_else(macos_monitors)
-        .unwrap_or_else(|| vec![placeholder_monitor()])
+    let found: Vec<Monitor> = aetherflow::displays::detect()
+        .into_iter()
+        .map(|d| Monitor { name: d.name, x: d.x, y: d.y, w: d.w, h: d.h })
+        .collect();
+    if found.is_empty() {
+        vec![placeholder_monitor()]
+    } else {
+        found
+    }
 }
 
 fn placeholder_monitor() -> Monitor {
@@ -78,127 +82,25 @@ fn placeholder_monitor() -> Monitor {
     }
 }
 
-/// Mode sizes are physical pixels while positions are logical, so a
-/// scaled monitor has to be shrunk by its scale to line up with the
-/// positions of its neighbours.
-fn logical(px: i64, scale: f64) -> i32 {
-    if scale > 0.0 {
-        (px as f64 / scale).round() as i32
-    } else {
-        px as i32
-    }
-}
-
-fn hyprctl_monitors() -> Option<Vec<Monitor>> {
-    let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let list = value.as_array()?;
-    let monitors: Vec<Monitor> = list
-        .iter()
-        .filter(|m| m.get("disabled").and_then(|d| d.as_bool()) != Some(true))
-        .filter_map(|m| {
-            let scale = m.get("scale").and_then(|s| s.as_f64()).unwrap_or(1.0);
-            Some(Monitor {
-                name: m.get("name")?.as_str()?.to_string(),
-                x: m.get("x")?.as_i64()? as i32,
-                y: m.get("y")?.as_i64()? as i32,
-                w: logical(m.get("width")?.as_i64()?, scale),
-                h: logical(m.get("height")?.as_i64()?, scale),
-            })
-        })
-        .filter(|m| m.w > 0 && m.h > 0)
-        .collect();
-    if monitors.is_empty() {
-        None
-    } else {
-        Some(monitors)
-    }
-}
-
-fn kscreen_monitors() -> Option<Vec<Monitor>> {
-    let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let outputs = value.get("outputs")?.as_array()?;
-    let monitors: Vec<Monitor> = outputs
-        .iter()
-        .filter(|o| o.get("connected").and_then(|c| c.as_bool()) == Some(true))
-        .filter(|o| o.get("enabled").and_then(|e| e.as_bool()) == Some(true))
-        .filter_map(|o| {
-            let name = o.get("name")?.as_str()?.to_string();
-            let pos = o.get("pos")?;
-            let x = pos.get("x")?.as_i64()? as i32;
-            let y = pos.get("y")?.as_i64()? as i32;
-            let current_mode_id = o.get("currentModeId")?.as_str()?;
-            let modes = o.get("modes")?.as_array()?;
-            let mode = modes.iter().find(|m| m.get("id").and_then(|i| i.as_str()) == Some(current_mode_id))?;
-            let size = mode.get("size")?;
-            let scale = o.get("scale").and_then(|s| s.as_f64()).unwrap_or(1.0);
-            let w = logical(size.get("width")?.as_i64()?, scale);
-            let h = logical(size.get("height")?.as_i64()?, scale);
-            Some(Monitor { name, x, y, w, h })
-        })
-        .filter(|m| m.w > 0 && m.h > 0)
-        .collect();
-    if monitors.is_empty() {
-        None
-    } else {
-        Some(monitors)
-    }
-}
-
-fn macos_monitors() -> Option<Vec<Monitor>> {
-    let script = r#"import CoreGraphics
-let max: UInt32 = 16
-var ids = [CGDirectDisplayID](repeating: 0, count: Int(max))
-var count: UInt32 = 0
-if CGGetActiveDisplayList(max, &ids, &count) != .success { exit(1) }
-for i in 0..<Int(count) {
-  let b = CGDisplayBounds(ids[i])
-  let main = CGDisplayIsMain(ids[i]) != 0
-  print("\(ids[i]) \(Int(b.origin.x)) \(Int(b.origin.y)) \(Int(b.size.width)) \(Int(b.size.height)) \(main ? 1 : 0)")
-}
-"#;
-    let out = Command::new("swift").args(["-e", script]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let monitors: Vec<Monitor> = text
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let id = parts.next()?;
-            let x: i32 = parts.next()?.parse().ok()?;
-            let y: i32 = parts.next()?.parse().ok()?;
-            let w: i32 = parts.next()?.parse().ok()?;
-            let h: i32 = parts.next()?.parse().ok()?;
-            Some(Monitor {
-                name: format!("Display {id}"),
-                x,
-                y,
-                w,
-                h,
-            })
-        })
-        .filter(|m| m.w > 0 && m.h > 0)
-        .collect();
-    if monitors.is_empty() {
-        None
-    } else {
-        Some(monitors)
-    }
-}
-
 /// Drag the other computer onto a side of this machine's screens.
 /// `edge` is `left`, `right`, `top`, or `bottom`. `drag` is the peer's
 /// canvas position while the pointer is down.
-pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    edge: &mut String,
+    drag: &mut Option<Pos2>,
+    peer: &[aetherflow::displays::Display],
+) {
+    if peer.is_empty() {
+        show_placeholder(ui, edge, drag);
+    } else {
+        show_displays(ui, edge, drag, peer);
+    }
+}
+
+/// The peer did not say what displays it has (an older version, or not
+/// connected): one generic box.
+fn show_placeholder(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
     ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
     let monitors = monitors(ui.ctx());
     let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
@@ -295,6 +197,150 @@ pub fn show(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
         egui::FontId::proportional(12.0),
         contrast_text(ui.visuals().selection.bg_fill, ui.visuals().text_color()),
     );
+
+    ui.label(format!("Other computer sits on the {} of this machine.", edge_word(edge)));
+}
+
+/// Where the two machines' displays sit on the canvas for one edge.
+struct Arrangement {
+    scale: f32,
+    local_min: Pos2,
+    peer_min: Pos2,
+    peer_size: Vec2,
+}
+
+/// One scale for both machines (so their sizes compare truthfully), with the
+/// peer's block on `edge` of ours and the pair centred in `content`.
+fn arrange(edge: &str, content: Rect, local: Vec2, peer: Vec2, gap: f32) -> Arrangement {
+    let sideways = !matches!(edge, "top" | "bottom");
+    let scale = if sideways {
+        ((content.width() - gap) / (local.x + peer.x)).min(content.height() / local.y.max(peer.y))
+    } else {
+        (content.width() / local.x.max(peer.x)).min((content.height() - gap) / (local.y + peer.y))
+    }
+    .max(0.01);
+    let (l, p) = (local * scale, peer * scale);
+    let c = content.center();
+    let (local_min, peer_min) = match edge {
+        "left" => {
+            let x0 = c.x - (p.x + gap + l.x) / 2.0;
+            (Pos2::new(x0 + p.x + gap, c.y - l.y / 2.0), Pos2::new(x0, c.y - p.y / 2.0))
+        }
+        "top" => {
+            let y0 = c.y - (p.y + gap + l.y) / 2.0;
+            (Pos2::new(c.x - l.x / 2.0, y0 + p.y + gap), Pos2::new(c.x - p.x / 2.0, y0))
+        }
+        "bottom" => {
+            let y0 = c.y - (l.y + gap + p.y) / 2.0;
+            (Pos2::new(c.x - l.x / 2.0, y0), Pos2::new(c.x - p.x / 2.0, y0 + l.y + gap))
+        }
+        _ => {
+            let x0 = c.x - (l.x + gap + p.x) / 2.0;
+            (Pos2::new(x0, c.y - l.y / 2.0), Pos2::new(x0 + l.x + gap, c.y - p.y / 2.0))
+        }
+    };
+    Arrangement { scale, local_min, peer_min, peer_size: p }
+}
+
+fn peer_bounds(peer: &[aetherflow::displays::Display]) -> (i32, i32, i32, i32) {
+    let mut b = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for d in peer {
+        b = (b.0.min(d.x), b.1.min(d.y), b.2.max(d.x + d.w), b.3.max(d.y + d.h));
+    }
+    b
+}
+
+fn draw_display(ui: &egui::Ui, painter: &egui::Painter, rect: Rect, label: &str, fill: Color32, stroke: Stroke, text: Color32) {
+    painter.rect(rect, 3.0, fill, stroke, egui::StrokeKind::Inside);
+    if rect.width() > 60.0 && rect.height() > 28.0 {
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), text);
+    }
+    let _ = ui;
+}
+
+/// The peer told us its displays: draw them, at the same scale as ours, on
+/// the side it sits. Dragging moves them all together to another side.
+fn show_displays(
+    ui: &mut egui::Ui,
+    edge: &mut String,
+    drag: &mut Option<Pos2>,
+    peer: &[aetherflow::displays::Display],
+) {
+    ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+    let monitors = monitors(ui.ctx());
+    let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
+    let painter = ui.painter_at(canvas);
+    painter.rect_filled(canvas, 6.0, ui.visuals().extreme_bg_color);
+
+    let (lx0, ly0, lx1, ly1) = bounds(&monitors);
+    let local = Vec2::new((lx1 - lx0).max(1) as f32, (ly1 - ly0).max(1) as f32);
+    let (px0, py0, px1, py1) = peer_bounds(peer);
+    let peer_world = Vec2::new((px1 - px0).max(1) as f32, (py1 - py0).max(1) as f32);
+    let content = canvas.shrink(28.0);
+    let gap = 14.0;
+
+    let mut arr = arrange(edge, content, local, peer_world, gap);
+    let local_rects = |a: &Arrangement| -> Vec<Rect> {
+        monitors
+            .iter()
+            .map(|m| {
+                let at = a.local_min + Vec2::new((m.x - lx0) as f32, (m.y - ly0) as f32) * a.scale;
+                Rect::from_min_size(at, Vec2::new(m.w as f32, m.h as f32) * a.scale)
+            })
+            .collect()
+    };
+    let mut rects = local_rects(&arr);
+    let mut block = match *drag {
+        Some(pos) => Rect::from_min_size(pos, arr.peer_size),
+        None => Rect::from_min_size(arr.peer_min, arr.peer_size),
+    };
+
+    let pointer = response.interact_pointer_pos();
+    if response.drag_started() && pointer.is_some_and(|pos| block.contains(pos)) {
+        *drag = Some(block.min);
+    }
+    if let Some(at) = drag.as_mut() {
+        if response.dragged() {
+            *at += response.drag_delta();
+            block = Rect::from_min_size(*at, arr.peer_size);
+        }
+    }
+    if response.drag_stopped() && drag.is_some() {
+        let union = union(&rects).unwrap_or(canvas);
+        *edge = nearest_edge(union, block.center()).to_string();
+        *drag = None;
+        arr = arrange(edge, content, local, peer_world, gap);
+        rects = local_rects(&arr);
+        block = Rect::from_min_size(arr.peer_min, arr.peer_size);
+    }
+
+    let plain = ui.visuals().widgets.inactive.bg_stroke.color;
+    for (monitor, rect) in monitors.iter().zip(rects.iter()) {
+        draw_display(
+            ui,
+            &painter,
+            *rect,
+            &format!("{}\n{}×{}", monitor.name, monitor.w, monitor.h),
+            ui.visuals().faint_bg_color,
+            Stroke::new(1.0_f32, plain),
+            ui.visuals().text_color(),
+        );
+    }
+    let selected = ui.visuals().selection.bg_fill;
+    let text = contrast_text(selected, ui.visuals().text_color());
+    for d in peer {
+        let at = block.min + Vec2::new((d.x - px0) as f32, (d.y - py0) as f32) * arr.scale;
+        let rect = Rect::from_min_size(at, Vec2::new(d.w as f32, d.h as f32) * arr.scale);
+        draw_display(
+            ui,
+            &painter,
+            rect,
+            &format!("{}\n{}×{}", d.name, d.w, d.h),
+            selected,
+            Stroke::new(1.5_f32, ui.visuals().selection.stroke.color),
+            text,
+        );
+    }
 
     ui.label(format!("Other computer sits on the {} of this machine.", edge_word(edge)));
 }
@@ -436,6 +482,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_peer_is_placed_on_the_chosen_side_at_the_same_scale() {
+        let content = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(600.0, 150.0));
+        let local = Vec2::new(3440.0, 1440.0);
+        let peer = Vec2::new(6000.0, 1440.0);
+        for edge in ["left", "right", "top", "bottom"] {
+            let a = arrange(edge, content, local, peer, 10.0);
+            let l = local * a.scale;
+            // Both blocks fit inside the canvas.
+            assert!(a.local_min.x >= -0.5 && a.local_min.x + l.x <= content.max.x + 0.5, "{edge}");
+            assert!(a.peer_min.x >= -0.5 && a.peer_min.x + a.peer_size.x <= content.max.x + 0.5, "{edge}");
+            assert!(a.local_min.y >= -0.5 && a.local_min.y + l.y <= content.max.y + 0.5, "{edge}");
+            assert!(a.peer_min.y >= -0.5 && a.peer_min.y + a.peer_size.y <= content.max.y + 0.5, "{edge}");
+            // Same scale: sizes keep their real proportions.
+            assert!((a.peer_size.x / l.x - peer.x / local.x).abs() < 0.001, "{edge}");
+            // And the peer is on the side asked for.
+            match edge {
+                "left" => assert!(a.peer_min.x + a.peer_size.x <= a.local_min.x),
+                "right" => assert!(a.peer_min.x >= a.local_min.x + l.x),
+                "top" => assert!(a.peer_min.y + a.peer_size.y <= a.local_min.y),
+                _ => assert!(a.peer_min.y >= a.local_min.y + l.y),
+            }
+        }
+    }
+
+    #[test]
     fn detection_does_not_block_the_caller() {
         let ctx = egui::Context::default();
         // Nothing detected yet: the first call must hand back the
@@ -452,10 +523,4 @@ mod tests {
         assert!(!monitors(&ctx).is_empty());
     }
 
-    #[test]
-    fn scaled_modes_become_logical_sizes() {
-        assert_eq!(logical(2880, 1.5), 1920);
-        assert_eq!(logical(3440, 1.0), 3440);
-        assert_eq!(logical(1920, 0.0), 1920);
-    }
 }

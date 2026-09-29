@@ -370,6 +370,11 @@ mod capture {
         }
     }
 
+    /// The displays, for the arrangement view (see `crate::displays`).
+    pub(super) fn displays() -> Vec<crate::DisplayInfo> {
+        VirtualDesktopLayout::describe()
+    }
+
     /// Represents a single display in the virtual desktop layout.
     #[derive(Debug, Clone)]
     struct ScreenGeometry {
@@ -446,6 +451,26 @@ mod capture {
 
             info!(screen_count = screens.len(), "built virtual desktop layout");
             Ok(Self { screens })
+        }
+
+        /// The displays, for the arrangement view.
+        pub(super) fn describe() -> Vec<crate::DisplayInfo> {
+            match Self::build() {
+                Ok(layout) => layout
+                    .screens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| crate::DisplayInfo {
+                        name: format!("Display {}", i + 1),
+                        x: s.x,
+                        y: s.y,
+                        w: s.width as i32,
+                        h: s.height as i32,
+                        primary: s.is_primary,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         }
 
         /// Finds which screen contains the given point.
@@ -1617,6 +1642,27 @@ mod capture {
             assert!(pulled_back_onto_host(&s, Edge::Right, vx - 1_010.0, vy));
         }
     }
+}
+
+/// One display, in logical pixels.
+#[derive(Debug, Clone)]
+pub struct DisplayInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
+/// This Mac's displays. Empty off macOS or when they cannot be read.
+pub fn displays() -> Vec<DisplayInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        capture::displays()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
 }
 
 /// Privacy permissions this process still lacks to capture the keyboard

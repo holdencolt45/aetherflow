@@ -110,6 +110,7 @@ struct ServiceView {
     installed: bool,
     running: bool,
     phase: Option<SessionPhase>,
+    peer_displays: Vec<aetherflow::displays::Display>,
     checked: Option<Instant>,
 }
 
@@ -162,6 +163,15 @@ impl App {
         }
     }
 
+    /// The other computer's displays, from the service or from this window.
+    fn peer_displays(&self) -> Vec<aetherflow::displays::Display> {
+        if self.uses_service() {
+            self.service.peer_displays.clone()
+        } else {
+            self.session.as_ref().map(|h| h.peer_displays()).unwrap_or_default()
+        }
+    }
+
     fn running(&self) -> bool {
         if self.uses_service() {
             self.service.running
@@ -178,17 +188,21 @@ impl App {
         if !force && !due {
             // Status file is cheap; re-read it every frame.
             if self.service.running {
-                self.service.phase = service::read_status(&self.data_dir).map(|s| s.phase);
+                let status = service::read_status(&self.data_dir);
+                self.service.phase = status.as_ref().map(|s| s.phase.clone());
+                self.service.peer_displays = status.map(|s| s.peer_displays).unwrap_or_default();
             }
             return;
         }
         self.service.installed = service::is_installed();
         self.service.running = self.service.installed && service::is_running();
-        self.service.phase = if self.service.running {
-            service::read_status(&self.data_dir).map(|s| s.phase)
+        let status = if self.service.running {
+            service::read_status(&self.data_dir)
         } else {
             None
         };
+        self.service.phase = status.as_ref().map(|s| s.phase.clone());
+        self.service.peer_displays = status.map(|s| s.peer_displays).unwrap_or_default();
         self.service.checked = Some(Instant::now());
     }
 
@@ -427,7 +441,10 @@ impl App {
         self.connection(ui);
 
         widgets::section(ui, "Arrangement", |g| {
-            g.full(|ui| layout::show(ui, &mut self.cfg.edge, &mut self.layout_drag));
+            {
+                let peer = self.peer_displays();
+                g.full(|ui| layout::show(ui, &mut self.cfg.edge, &mut self.layout_drag, &peer));
+            }
         });
 
         self.options(ui);
@@ -1079,7 +1096,7 @@ fn serve(on_phase: PhaseSink) -> u8 {
         Ok(cfg) => cfg,
         Err(e) => {
             tracing::error!("cannot start: {e:#}");
-            let _ = service::write_status(&dir, &SessionPhase::Error { message: format!("{e:#}") });
+            let _ = service::write_status(&dir, &SessionPhase::Error { message: format!("{e:#}") }, &[]);
             return 1;
         }
     };
@@ -1093,6 +1110,7 @@ fn serve(on_phase: PhaseSink) -> u8 {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         let mut last: Option<SessionPhase> = None;
+        let mut last_displays: Vec<aetherflow::displays::Display> = Vec::new();
         #[cfg(target_os = "linux")]
         let tray = tray::spawn(ICON_PNG, handle.phase()).await;
         let mut notifier = service::Notifier::default();
@@ -1110,13 +1128,18 @@ fn serve(on_phase: PhaseSink) -> u8 {
                 handle.stop();
                 restart_self();
             }
+            let peer_displays = handle.peer_displays();
+            if peer_displays != last_displays {
+                let _ = service::write_status(&dir, &phase, &peer_displays);
+                last_displays = peer_displays.clone();
+            }
             if Some(&phase) != last.as_ref() {
                 on_phase(&phase);
                 #[cfg(target_os = "linux")]
                 if let Some(tray) = &tray {
                     tray::set_phase(tray, phase.clone()).await;
                 }
-                let _ = service::write_status(&dir, &phase);
+                let _ = service::write_status(&dir, &phase, &peer_displays);
                 last = Some(phase.clone());
             }
             if let Some((title, body)) = notifier.update(&phase) {
