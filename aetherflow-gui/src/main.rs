@@ -12,6 +12,8 @@ mod permissions;
 mod tray;
 #[cfg(target_os = "macos")]
 mod tray_mac;
+#[cfg(target_os = "windows")]
+mod tray_win;
 mod widgets;
 
 use aetherflow::config::GuiConfig;
@@ -144,6 +146,8 @@ struct App {
     permissions: Option<permissions::Permissions>,
     permissions_checked: Option<Instant>,
     permissions_requested: bool,
+    #[cfg(target_os = "windows")]
+    tray: Option<tray_win::WinTray>,
 }
 
 impl App {
@@ -941,12 +945,34 @@ impl eframe::App for App {
             _ => {}
         }
 
-        // ⌘W closes the window, ⌘Q quits (Ctrl on Linux).
-        let close = ctx.input_mut(|i| {
+        // On Windows the window hides to the notification-area icon instead
+        // of closing; the session keeps running. Quit is in the icon's menu.
+        #[cfg(target_os = "windows")]
+        {
+            let (word, _, _) = self.status();
+            if let Some(tray) = self.tray.as_mut() {
+                tray.set_status(&word);
+                if ctx.input(|i| i.viewport().close_requested()) && !tray.quit_requested() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    tray.hide_window();
+                }
+            }
+        }
+
+        // ⌘W closes the window, ⌘Q quits (Ctrl on Linux and Windows).
+        let close_window = ctx.input_mut(|i| {
             i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W))
-                || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q))
         });
-        if close {
+        let quit = ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Q))
+        });
+        #[cfg(target_os = "windows")]
+        if quit {
+            if let Some(tray) = &self.tray {
+                tray.request_quit();
+            }
+        }
+        if close_window || quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
@@ -1245,6 +1271,9 @@ fn run_window() -> eframe::Result<()> {
     aetherflow::install_panic_hook();
     if !claim_window() {
         tracing::info!("the window is already open");
+        // It may be hidden in the notification area.
+        #[cfg(target_os = "windows")]
+        tray_win::show_existing_window();
         return Ok(());
     }
 
@@ -1318,6 +1347,8 @@ fn run_window() -> eframe::Result<()> {
                 permissions: None,
                 permissions_checked: None,
                 permissions_requested: false,
+                #[cfg(target_os = "windows")]
+                tray: tray_win::WinTray::new(cc),
             };
             app.reload_peers();
             app.refresh_service(true);

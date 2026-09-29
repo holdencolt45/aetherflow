@@ -54,6 +54,13 @@ something; if an item is done, move it into the table above.
 - **No distro packages.** The Arch, systemd and Homebrew templates were
   unfinished and are removed; the Rust installer (`aetherflow-install`) and
   `packaging/macos/install-app.sh` are the supported install paths.
+- **Windows tray icon is only tested in a VM.** The window hides to a
+  notification-area icon on close (Open and Quit in its menu; Ctrl+Q also
+  quits; starting the app again shows the hidden window). Checked on a
+  Windows 11 VM by closing, relaunching and quitting; the icon's own menu was
+  not clicked and no real Windows PC has run it. Set `AETHERFLOW_NO_TRAY=1`
+  to make the window close normally. That VM has no OpenGL 2, so the window
+  only starts with a software OpenGL next to the exe (Mesa, `GALLIUM_DRIVER=softpipe`).
 - **Arrangement is drawn but not yet per display (issue #3).** Both sides
   send their displays in `Hello` and the view draws the peer's real displays
   at one scale. The host owns the arrangement: it sends its edge in `Hello`

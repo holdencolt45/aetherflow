@@ -85,12 +85,14 @@ dependencies = [
  "core-foundation 0.10.1",
  "eframe",
  "ksni",
+ "raw-window-handle",
  "serde_json",
  "tao",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows 0.58.0",
 ]
 
 [[package]]
