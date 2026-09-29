@@ -34,6 +34,11 @@ else
   echo "No AetherFlow Local Signing identity; signing ad hoc (privacy grants reset on rebuild)." >&2
   codesign --force --deep -s - "$app"
 fi
+# This copy has the installed app's bundle id. Left registered, the Dock and
+# Launch Services can pick it instead of the installed one, which shows up as
+# a blank icon in Recent Apps.
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+[ -x "$lsregister" ] && "$lsregister" -u "$app" 2>/dev/null || true
 echo "Built $app"
 echo "Drag AetherFlow.app to /Applications, open it once, then grant"
 echo "Accessibility and Input Monitoring to AetherFlow (not target/debug/aetherflow)"
