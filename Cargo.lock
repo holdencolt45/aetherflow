@@ -85,6 +85,8 @@ dependencies = [
  "core-foundation 0.10.1",
  "eframe",
  "ksni",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "serde_json",
  "tao",
  "tokio",

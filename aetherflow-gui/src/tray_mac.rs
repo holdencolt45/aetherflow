@@ -18,7 +18,29 @@ const MENU_BAR_ICON: &[u8] = include_bytes!("../../packaging/icons/macos/MenuBar
 enum UserEvent {
     Phase(SessionPhase),
     Menu(tray_icon::menu::MenuId),
+    /// Put the service back to a background app.
+    Background,
     Done(u8),
+}
+
+/// Launch Services re-applies the bundle's own type (a normal Dock app) when
+/// the icon is clicked, undoing the background mode set at start-up. Set it
+/// again once that has settled.
+fn keep_in_background(proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        for delay in [300, 1200, 3000] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let _ = proxy.send_event(UserEvent::Background);
+        }
+    });
+}
+
+fn set_background() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+    }
 }
 
 /// Start the settings window, or leave the open one alone.
@@ -45,11 +67,17 @@ pub fn run<F>(service: F) -> std::process::ExitCode
 where
     F: FnOnce(Box<dyn Fn(&SessionPhase) + Send>) -> u8 + Send + 'static,
 {
+    // tao only switches to a background app once launching has finished, and
+    // until then macOS treats this process as a normal app: a Dock tile that
+    // bounces, and one a Dock "Quit" would use to kill the service. Switch
+    // first.
+    set_background();
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     // No Dock icon or app menu: this is a background service.
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
 
+    let reopen_proxy = event_loop.create_proxy();
     let menu_proxy = event_loop.create_proxy();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let _ = menu_proxy.send_event(UserEvent::Menu(event.id));
@@ -90,6 +118,13 @@ where
                     Err(e) => tracing::warn!("no menu-bar icon: {e}"),
                 }
             }
+            // The app's icon was clicked (Dock, Finder, Launchpad) while only
+            // the service is running: show the window.
+            Event::Reopen { .. } => {
+                open_window();
+                keep_in_background(&reopen_proxy);
+            }
+            Event::UserEvent(UserEvent::Background) => set_background(),
             Event::UserEvent(UserEvent::Phase(phase)) => {
                 let text = crate::status_text(&phase);
                 status.set_text(&text);
