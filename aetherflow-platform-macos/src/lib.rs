@@ -1644,16 +1644,7 @@ mod capture {
     }
 }
 
-/// One display, in logical pixels.
-#[derive(Debug, Clone)]
-pub struct DisplayInfo {
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub primary: bool,
-}
+pub use aetherflow_platform::DisplayInfo;
 
 /// This Mac's displays. Empty off macOS or when they cannot be read.
 pub fn displays() -> Vec<DisplayInfo> {

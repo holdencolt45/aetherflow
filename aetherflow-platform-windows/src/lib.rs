@@ -31,6 +31,18 @@ use tracing::warn;
 
 #[cfg(target_os = "windows")]
 mod capture;
+
+pub use aetherflow_platform::DisplayInfo;
+
+/// This machine's monitors. Empty off Windows or when they cannot be read.
+pub fn displays() -> Vec<DisplayInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        capture::displays()
+    }
+    #[cfg(not(target_os = "windows"))]
+    Vec::new()
+}
 #[cfg(target_os = "windows")]
 mod clipboard;
 

@@ -4,8 +4,11 @@
 //! session, and writes its state to `status.json` for the window to show.
 
 use crate::SessionPhase;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use anyhow::Context;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 /// Argument that starts the window's program as the headless service.
@@ -145,6 +148,7 @@ impl Notifier {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn home() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home))
@@ -275,6 +279,7 @@ pub fn systemd_unit(exe: &Path, restart: bool) -> String {
     )
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd
         .output()

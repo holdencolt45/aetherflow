@@ -88,8 +88,27 @@ struct ScreenGeometry {
     y: i32,
     width: i32,
     height: i32,
-    #[allow(dead_code)] // parity with the macOS/Wayland ScreenGeometry shape; not read yet here either
     is_primary: bool,
+}
+
+/// The monitors, for the arrangement view. Empty if they cannot be read.
+pub(super) fn displays() -> Vec<crate::DisplayInfo> {
+    match VirtualDesktopLayout::build() {
+        Ok(layout) => layout
+            .screens
+            .iter()
+            .enumerate()
+            .map(|(i, s)| crate::DisplayInfo {
+                name: format!("Display {}", i + 1),
+                x: s.x,
+                y: s.y,
+                w: s.width,
+                h: s.height,
+                primary: s.is_primary,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Virtual desktop layout -- all monitors arranged in 2D space, queried

@@ -61,7 +61,8 @@ something; if an item is done, move it into the table above.
   `edge` setting is not used to run a session). Still to do: place each
   display on its own, and make edge crossing pick the local and remote
   display from that arrangement (it still uses one edge and a position along
-  it). Windows sends no displays yet.
+  it). Windows now sends its displays too (read from the same monitor
+  layout its capture uses); not yet tried against a live host.
 - **No automated end-to-end test** (two processes, simulated network);
   input capture/injection has only been verified by hand.
 

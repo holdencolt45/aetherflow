@@ -3,6 +3,7 @@
 
 use aetherflow_proto::v1::Display as WireDisplay;
 use serde::{Deserialize, Serialize};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::process::Command;
 
 /// One display, in logical pixels (after scaling).
@@ -62,7 +63,14 @@ pub fn detect() -> Vec<Display> {
             .map(|d| Display { name: d.name, x: d.x, y: d.y, w: d.w, h: d.h, primary: d.primary })
             .collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        aetherflow_platform_windows::displays()
+            .into_iter()
+            .map(|d| Display { name: d.name, x: d.x, y: d.y, w: d.w, h: d.h, primary: d.primary })
+            .collect()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         hyprctl_displays().or_else(kscreen_displays).unwrap_or_default()
     }
@@ -71,6 +79,7 @@ pub fn detect() -> Vec<Display> {
 /// Mode sizes are physical pixels while positions are logical, so a
 /// scaled monitor has to be shrunk by its scale to line up with the
 /// positions of its neighbours.
+#[allow(dead_code)] // only the Linux detection uses it
 fn logical(px: i64, scale: f64) -> i32 {
     if scale > 0.0 {
         (px as f64 / scale).round() as i32
@@ -79,7 +88,7 @@ fn logical(px: i64, scale: f64) -> i32 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn hyprctl_displays() -> Option<Vec<Display>> {
     let out = Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
     if !out.status.success() {
@@ -110,7 +119,7 @@ fn hyprctl_displays() -> Option<Vec<Display>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn kscreen_displays() -> Option<Vec<Display>> {
     let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
     if !out.status.success() {
@@ -163,6 +172,15 @@ mod tests {
         let mut wire = to_wire(&ours);
         wire.push(WireDisplay { name: "broken".into(), x: 0, y: 0, width: 0, height: 0, primary: false });
         assert_eq!(from_wire(&wire), ours);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_reports_at_least_one_sized_display() {
+        let found = detect();
+        assert!(!found.is_empty(), "no displays reported");
+        assert!(found.iter().all(|d| d.w > 0 && d.h > 0));
+        assert!(found.iter().any(|d| d.primary), "no primary display");
     }
 
     #[test]
