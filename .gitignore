@@ -4,3 +4,4 @@
 *.swp
 packaging/macos/AetherFlow.app/Contents/MacOS/
 packaging/macos/AetherFlow.app/Contents/Resources/
+packaging/macos/AetherFlow.app/Contents/Library/

@@ -19,8 +19,20 @@ cp "$bin" "$app/Contents/MacOS/aetherflow-gui"
 # NSPasteboard helper; without it image copies never leave the Mac.
 cp "$tool" "$app/Contents/MacOS/clipboard-tool"
 chmod +x "$app/Contents/MacOS/aetherflow-gui" "$app/Contents/MacOS/clipboard-tool"
-# Sign the whole bundle so macOS sees one app (and one privacy grant).
-# With a stable local identity the privacy grants survive rebuilds; an
+# The background service is a second, nested app: background-only
+# (LSUIElement) with its own bundle id. As the same bundle as the window,
+# macOS gave the service a blank Dock tile that bounced and could be quit from
+# the Dock. It needs its own Accessibility and Input Monitoring grants
+# ("AetherFlow Service" in System Settings > Privacy & Security).
+helper="$app/Contents/Library/LoginItems/AetherFlow Service.app"
+rm -rf "$helper"
+mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+cp "$root/packaging/macos/AetherFlowService-Info.plist" "$helper/Contents/Info.plist"
+cp "$root/packaging/icons/macos/Aetherflow-color.icns" "$helper/Contents/Resources/AppIcon.icns"
+cp "$bin" "$helper/Contents/MacOS/aetherflow-gui"
+cp "$tool" "$helper/Contents/MacOS/clipboard-tool"
+chmod +x "$helper/Contents/MacOS/aetherflow-gui" "$helper/Contents/MacOS/clipboard-tool"
+# Sign the bundle, and the helper inside it. With a stable local identity the privacy grants survive rebuilds; an
 # ad-hoc signature changes with every build and macOS forgets the grants.
 kc="$HOME/Library/Keychains/aetherflow-signing.keychain-db"
 pwfile="$HOME/.aetherflow-signing/pw"
@@ -29,9 +41,11 @@ if [ -f "$kc" ] && [ -f "$pwfile" ]; then
   identity=$(security find-identity -p codesigning "$kc" | awk '/AetherFlow Local Signing/ {print $2; exit}')
 fi
 if [ -n "${identity:-}" ]; then
+  codesign --force --deep -s "$identity" --keychain "$kc" "$helper"
   codesign --force --deep -s "$identity" --keychain "$kc" "$app"
 else
   echo "No AetherFlow Local Signing identity; signing ad hoc (privacy grants reset on rebuild)." >&2
+  codesign --force --deep -s - "$helper"
   codesign --force --deep -s - "$app"
 fi
 # This copy has the installed app's bundle id. Left registered, the Dock and

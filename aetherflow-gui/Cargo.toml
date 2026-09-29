@@ -23,5 +23,3 @@ ksni = "0.3.6"
 core-foundation = "0.10"
 tray-icon = "0.25"
 tao = "0.37"
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }

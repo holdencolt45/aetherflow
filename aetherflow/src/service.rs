@@ -170,6 +170,28 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// The program the LaunchAgent should run for the app at `exe`.
+///
+/// On macOS the service is a separate background-only app nested in the main
+/// one, so it has no Dock tile of its own and does not share the window's app
+/// identity. Falls back to `exe` when there is no such helper (a plain
+/// `cargo build`).
+pub fn service_executable(exe: &Path) -> PathBuf {
+    let helper = (|| {
+        let name = exe.file_name()?;
+        let macos_dir = exe.parent()?;
+        let contents = macos_dir.parent()?;
+        if macos_dir.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
+            return None;
+        }
+        let helper = contents
+            .join("Library/LoginItems/AetherFlow Service.app/Contents/MacOS")
+            .join(name);
+        helper.is_file().then_some(helper)
+    })();
+    helper.unwrap_or_else(|| exe.to_path_buf())
+}
+
 /// The LaunchAgent for `exe`. With `restart`, launchd starts it again
 /// when it exits with an error (not when it is stopped on purpose).
 pub fn launch_agent(exe: &Path, log: &Path, restart: bool) -> String {
@@ -280,7 +302,7 @@ pub fn install(exe: &Path, data_dir: &Path, restart: bool) -> Result<()> {
         if was_loaded {
             let _ = stop();
         }
-        std::fs::write(&path, launch_agent(exe, &log_path(data_dir), restart))?;
+        std::fs::write(&path, launch_agent(&service_executable(exe), &log_path(data_dir), restart))?;
     }
     #[cfg(target_os = "linux")]
     {
