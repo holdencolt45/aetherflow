@@ -111,6 +111,7 @@ struct ServiceView {
     running: bool,
     phase: Option<SessionPhase>,
     peer_displays: Vec<aetherflow::displays::Display>,
+    arrangement_edge: Option<String>,
     checked: Option<Instant>,
 }
 
@@ -172,6 +173,15 @@ impl App {
         }
     }
 
+    /// On a client: the side the host says the other computer sits on.
+    fn arrangement_edge(&self) -> Option<String> {
+        if self.uses_service() {
+            self.service.arrangement_edge.clone()
+        } else {
+            self.session.as_ref().and_then(|h| h.arrangement_edge())
+        }
+    }
+
     fn running(&self) -> bool {
         if self.uses_service() {
             self.service.running
@@ -190,6 +200,7 @@ impl App {
             if self.service.running {
                 let status = service::read_status(&self.data_dir);
                 self.service.phase = status.as_ref().map(|s| s.phase.clone());
+                self.service.arrangement_edge = status.as_ref().and_then(|s| s.arrangement_edge.clone());
                 self.service.peer_displays = status.map(|s| s.peer_displays).unwrap_or_default();
             }
             return;
@@ -202,6 +213,7 @@ impl App {
             None
         };
         self.service.phase = status.as_ref().map(|s| s.phase.clone());
+        self.service.arrangement_edge = status.as_ref().and_then(|s| s.arrangement_edge.clone());
         self.service.peer_displays = status.map(|s| s.peer_displays).unwrap_or_default();
         self.service.checked = Some(Instant::now());
     }
@@ -443,7 +455,17 @@ impl App {
         widgets::section(ui, "Arrangement", |g| {
             {
                 let peer = self.peer_displays();
-                g.full(|ui| layout::show(ui, &mut self.cfg.edge, &mut self.layout_drag, &peer));
+                // The host owns the arrangement. A client shows what the host
+                // reported, or its saved setting until it has connected.
+                let locked = self.cfg.role == MachineRole::Client;
+                let mut edge = match (locked, self.arrangement_edge()) {
+                    (true, Some(reported)) => reported,
+                    _ => self.cfg.edge.clone(),
+                };
+                g.full(|ui| layout::show(ui, &mut edge, &mut self.layout_drag, &peer, locked));
+                if !locked {
+                    self.cfg.edge = edge;
+                }
             }
         });
 
@@ -1096,7 +1118,7 @@ fn serve(on_phase: PhaseSink) -> u8 {
         Ok(cfg) => cfg,
         Err(e) => {
             tracing::error!("cannot start: {e:#}");
-            let _ = service::write_status(&dir, &SessionPhase::Error { message: format!("{e:#}") }, &[]);
+            let _ = service::write_status(&dir, &SessionPhase::Error { message: format!("{e:#}") }, &[], None);
             return 1;
         }
     };
@@ -1111,6 +1133,7 @@ fn serve(on_phase: PhaseSink) -> u8 {
             .expect("SIGTERM handler");
         let mut last: Option<SessionPhase> = None;
         let mut last_displays: Vec<aetherflow::displays::Display> = Vec::new();
+        let mut last_arrangement: Option<String> = None;
         #[cfg(target_os = "linux")]
         let tray = tray::spawn(ICON_PNG, handle.phase()).await;
         let mut notifier = service::Notifier::default();
@@ -1129,9 +1152,11 @@ fn serve(on_phase: PhaseSink) -> u8 {
                 restart_self();
             }
             let peer_displays = handle.peer_displays();
-            if peer_displays != last_displays {
-                let _ = service::write_status(&dir, &phase, &peer_displays);
+            let arrangement = handle.arrangement_edge();
+            if peer_displays != last_displays || arrangement != last_arrangement {
+                let _ = service::write_status(&dir, &phase, &peer_displays, arrangement.as_deref());
                 last_displays = peer_displays.clone();
+                last_arrangement = arrangement.clone();
             }
             if Some(&phase) != last.as_ref() {
                 on_phase(&phase);
@@ -1139,7 +1164,7 @@ fn serve(on_phase: PhaseSink) -> u8 {
                 if let Some(tray) = &tray {
                     tray::set_phase(tray, phase.clone()).await;
                 }
-                let _ = service::write_status(&dir, &phase, &peer_displays);
+                let _ = service::write_status(&dir, &phase, &peer_displays, arrangement.as_deref());
                 last = Some(phase.clone());
             }
             if let Some((title, body)) = notifier.update(&phase) {

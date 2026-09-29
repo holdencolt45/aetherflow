@@ -118,6 +118,7 @@ pub struct SessionHandle {
     cancel: CancellationToken,
     phase: watch::Receiver<SessionPhase>,
     peer_displays: watch::Receiver<Vec<displays::Display>>,
+    arrangement_edge: watch::Receiver<Option<String>>,
 }
 
 impl SessionHandle {
@@ -133,6 +134,35 @@ impl SessionHandle {
     /// it did not say (an older version).
     pub fn peer_displays(&self) -> Vec<displays::Display> {
         self.peer_displays.borrow().clone()
+    }
+
+    /// On a client: the side of this machine's screens the host says the
+    /// other computer sits on. None on a host, when not connected, or when
+    /// the host did not say (an older version).
+    pub fn arrangement_edge(&self) -> Option<String> {
+        self.arrangement_edge.borrow().clone()
+    }
+}
+
+/// How an edge goes over the wire.
+pub fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Right => "right",
+        Edge::Left => "left",
+        Edge::Top => "top",
+        Edge::Bottom => "bottom",
+    }
+}
+
+/// The side the client is on, seen from the host, turned around to the side
+/// the host is on, seen from the client. None for a name we do not know.
+pub fn opposite_edge(edge: &str) -> Option<&'static str> {
+    match edge {
+        "right" => Some("left"),
+        "left" => Some("right"),
+        "top" => Some("bottom"),
+        "bottom" => Some("top"),
+        _ => None,
     }
 }
 
@@ -219,12 +249,13 @@ pub fn spawn_session(cfg: SessionConfig, rt: &tokio::runtime::Handle) -> Session
     };
     let (tx, rx) = watch::channel(initial);
     let (displays_tx, displays_rx) = watch::channel(Vec::new());
+    let (edge_tx, edge_rx) = watch::channel(None);
     let cancel_task = cancel.clone();
     rt.spawn(async move {
-        let next = supervise(cfg, cancel_task, tx.clone(), displays_tx).await;
+        let next = supervise(cfg, cancel_task, tx.clone(), displays_tx, edge_tx).await;
         let _ = tx.send(next);
     });
-    SessionHandle { cancel, phase: rx, peer_displays: displays_rx }
+    SessionHandle { cancel, phase: rx, peer_displays: displays_rx, arrangement_edge: edge_rx }
 }
 
 /// Run the session until cancelled. A dropped or refused connection is
@@ -234,13 +265,21 @@ async fn supervise(
     cancel: CancellationToken,
     phase: watch::Sender<SessionPhase>,
     peer_displays: watch::Sender<Vec<displays::Display>>,
+    arrangement_edge: watch::Sender<Option<String>>,
 ) -> SessionPhase {
     let mut backoff = 1;
     loop {
         let started = std::time::Instant::now();
-        let outcome =
-            run_configured(cfg.clone(), cancel.clone(), phase.clone(), peer_displays.clone()).await;
+        let outcome = run_configured(
+            cfg.clone(),
+            cancel.clone(),
+            phase.clone(),
+            peer_displays.clone(),
+            arrangement_edge.clone(),
+        )
+        .await;
         let _ = peer_displays.send(Vec::new());
+        let _ = arrangement_edge.send(None);
         if cancel.is_cancelled() {
             return SessionPhase::Idle;
         }
@@ -275,8 +314,12 @@ async fn run_configured(
     cancel: CancellationToken,
     phase: watch::Sender<SessionPhase>,
     peer_displays: watch::Sender<Vec<displays::Display>>,
+    arrangement_edge: watch::Sender<Option<String>>,
 ) -> Result<()> {
     let dir = data_dir().map_err(setup)?;
+    // The host owns the arrangement; a client shows the opposite of its edge.
+    let we_are_host = cfg.role == MachineRole::Host;
+    let our_edge = if we_are_host { edge_name(cfg.edge) } else { "" };
     // Read once per connection attempt; both sides tell the other in the Hello.
     let local_displays = tokio::task::spawn_blocking(displays::detect).await.unwrap_or_default();
     // A Mac host without permission would accept the peer and drop it at
@@ -326,6 +369,12 @@ async fn run_configured(
             .with_displays(displays::to_wire(&local_displays))
             .on_peer_displays(move |wire| {
                 let _ = peer_displays.send(displays::from_wire(&wire));
+            })
+            .with_edge(our_edge.to_string())
+            .on_peer_edge(move |edge| {
+                if !we_are_host {
+                    let _ = arrangement_edge.send(opposite_edge(&edge).map(String::from));
+                }
             })
             .on_peer({
                 let phase = phase.clone();
@@ -382,6 +431,9 @@ async fn run_configured(
                     );
                     session_role.note_peer_platform(&hello.platform);
                     let _ = peer_displays.send(displays::from_wire(&hello.displays));
+                    if !we_are_host {
+                        let _ = arrangement_edge.send(opposite_edge(&hello.edge).map(String::from));
+                    }
                     reported_layout = hello.keyboard_layout;
                 }
             }
@@ -400,6 +452,7 @@ async fn run_configured(
                         platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
                         displays: displays::to_wire(&local_displays),
+                        edge: our_edge.to_string(),
                     })),
                 })
                 .await?;
@@ -592,6 +645,24 @@ fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_client_shows_the_opposite_of_the_hosts_edge() {
+        assert_eq!(opposite_edge("right"), Some("left"));
+        assert_eq!(opposite_edge("left"), Some("right"));
+        assert_eq!(opposite_edge("top"), Some("bottom"));
+        assert_eq!(opposite_edge("bottom"), Some("top"));
+        // An older host sends none; the client keeps its saved setting.
+        assert_eq!(opposite_edge(""), None);
+        assert_eq!(opposite_edge("diagonal"), None);
+    }
+
+    #[test]
+    fn edges_go_over_the_wire_by_name() {
+        for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+            assert!(opposite_edge(edge_name(edge)).is_some());
+        }
+    }
+
     use super::*;
 
     const FP: &str = "993034813ace18d91ce8883bbcf499295bb3a36468df92977834b291f7522c73";

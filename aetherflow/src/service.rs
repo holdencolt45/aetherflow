@@ -24,6 +24,9 @@ pub struct Status {
     /// The connected computer's displays, for the arrangement view.
     #[serde(default)]
     pub peer_displays: Vec<crate::displays::Display>,
+    /// On a client: the side the host says the other computer sits on.
+    #[serde(default)]
+    pub arrangement_edge: Option<String>,
 }
 
 pub fn status_path(data_dir: &Path) -> PathBuf {
@@ -38,11 +41,13 @@ pub fn write_status(
     data_dir: &Path,
     phase: &SessionPhase,
     peer_displays: &[crate::displays::Display],
+    arrangement_edge: Option<&str>,
 ) -> Result<()> {
     let status = Status {
         pid: std::process::id(),
         phase: phase.clone(),
         peer_displays: peer_displays.to_vec(),
+        arrangement_edge: arrangement_edge.map(String::from),
     };
     let tmp = data_dir.join("status.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec(&status)?)?;
@@ -506,7 +511,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aetherflow-status-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let phase = SessionPhase::Retrying { message: "refused".into(), secs: 2 };
-        write_status(&dir, &phase, &[]).unwrap();
+        write_status(&dir, &phase, &[], None).unwrap();
         assert_eq!(read_status(&dir).unwrap().phase, phase);
         let _ = std::fs::remove_dir_all(&dir);
     }

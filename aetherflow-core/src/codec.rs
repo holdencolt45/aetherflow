@@ -75,6 +75,7 @@ mod tests {
                     height: 1440,
                     primary: true,
                 }],
+                edge: "right".into(),
             })),
         };
 

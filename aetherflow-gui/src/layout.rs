@@ -85,23 +85,35 @@ fn placeholder_monitor() -> Monitor {
 /// Drag the other computer onto a side of this machine's screens.
 /// `edge` is `left`, `right`, `top`, or `bottom`. `drag` is the peer's
 /// canvas position while the pointer is down.
+/// `locked` on a client: the host owns the arrangement, so it is shown and
+/// cannot be dragged here.
 pub fn show(
     ui: &mut egui::Ui,
     edge: &mut String,
     drag: &mut Option<Pos2>,
     peer: &[aetherflow::displays::Display],
+    locked: bool,
 ) {
     if peer.is_empty() {
-        show_placeholder(ui, edge, drag);
+        show_placeholder(ui, edge, drag, locked);
     } else {
-        show_displays(ui, edge, drag, peer);
+        show_displays(ui, edge, drag, peer, locked);
+    }
+    if locked {
+        ui.label(
+            egui::RichText::new("The computer with the keyboard and mouse sets this.")
+                .small()
+                .weak(),
+        );
     }
 }
 
 /// The peer did not say what displays it has (an older version, or not
 /// connected): one generic box.
-fn show_placeholder(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>) {
-    ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+fn show_placeholder(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2>, locked: bool) {
+    if !locked {
+        ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+    }
     let monitors = monitors(ui.ctx());
     let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
     let painter = ui.painter_at(canvas);
@@ -146,7 +158,7 @@ fn show_placeholder(ui: &mut egui::Ui, edge: &mut String, drag: &mut Option<Pos2
     };
 
     let pointer = response.interact_pointer_pos();
-    if response.drag_started() {
+    if response.drag_started() && !locked {
         if let Some(pos) = pointer {
             if peer_rect.contains(pos) {
                 *drag = Some(peer_rect.min);
@@ -265,8 +277,11 @@ fn show_displays(
     edge: &mut String,
     drag: &mut Option<Pos2>,
     peer: &[aetherflow::displays::Display],
+    locked: bool,
 ) {
-    ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+    if !locked {
+        ui.label(egui::RichText::new("Drag the other computer to the side it sits on.").small().weak());
+    }
     let monitors = monitors(ui.ctx());
     let (canvas, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 210.0), Sense::click_and_drag());
     let painter = ui.painter_at(canvas);
@@ -296,7 +311,7 @@ fn show_displays(
     };
 
     let pointer = response.interact_pointer_pos();
-    if response.drag_started() && pointer.is_some_and(|pos| block.contains(pos)) {
+    if response.drag_started() && !locked && pointer.is_some_and(|pos| block.contains(pos)) {
         *drag = Some(block.min);
     }
     if let Some(at) = drag.as_mut() {

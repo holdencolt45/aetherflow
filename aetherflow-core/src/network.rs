@@ -67,6 +67,10 @@ pub struct AetherServer {
     displays: Vec<Display>,
     /// Called with the peer's displays once its Hello arrives.
     on_peer_displays: Option<Box<dyn FnOnce(Vec<Display>) + Send>>,
+    /// The side of our screens the peer sits on; sent only when we are the host.
+    edge: String,
+    /// Called with the edge the host reports (empty if it sent none).
+    on_peer_edge: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 impl AetherServer {
@@ -92,7 +96,21 @@ impl AetherServer {
             on_peer: None,
             displays: Vec::new(),
             on_peer_displays: None,
+            edge: String::new(),
+            on_peer_edge: None,
         }
+    }
+
+    /// Tell the peer which side of our screens it sits on. Host only.
+    pub fn with_edge(mut self, edge: String) -> Self {
+        self.edge = edge;
+        self
+    }
+
+    /// Report the edge the host says we sit on (empty from a client).
+    pub fn on_peer_edge(mut self, f: impl FnOnce(String) + Send + 'static) -> Self {
+        self.on_peer_edge = Some(Box::new(f));
+        self
     }
 
     /// The displays to tell the peer about in our Hello.
@@ -150,6 +168,7 @@ impl AetherServer {
                 &self.screen_name,
                 &self.keyboard_layout,
                 &self.displays,
+                &self.edge,
             );
             let (peer, hello) = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
@@ -167,6 +186,7 @@ impl AetherServer {
             };
 
             let peer_displays = hello.as_ref().map(|h| h.displays.clone()).unwrap_or_default();
+            let peer_edge = hello.as_ref().map(|h| h.edge.clone()).unwrap_or_default();
             let peer_name = hello
                 .as_ref()
                 .map(|h| h.screen_name.clone())
@@ -189,6 +209,9 @@ impl AetherServer {
             if let Some(f) = self.on_peer_displays.take() {
                 f(peer_displays);
             }
+            if let Some(f) = self.on_peer_edge.take() {
+                f(peer_edge);
+            }
             if let Some(f) = self.on_peer.take() {
                 f(peer_name);
             }
@@ -209,6 +232,7 @@ impl AetherServer {
         screen_name: &str,
         keyboard_layout: &str,
         displays: &[Display],
+        edge: &str,
     ) -> Result<(Peer<tokio_rustls::server::TlsStream<TcpStream>>, Option<Hello>)> {
         use futures::SinkExt;
 
@@ -228,6 +252,7 @@ impl AetherServer {
                     platform: crate::session::local_platform().into(),
                     keyboard_layout: keyboard_layout.to_string(),
                     displays: displays.to_vec(),
+                    edge: edge.to_string(),
                 })),
             })
             .await?;
@@ -345,6 +370,7 @@ mod tests {
                     platform: "linux".into(),
                     keyboard_layout: String::new(),
                     displays: Vec::new(),
+                    edge: String::new(),
                 })),
             })
             .await

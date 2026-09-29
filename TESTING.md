@@ -56,10 +56,12 @@ something; if an item is done, move it into the table above.
   (`aetherflow-install`) is the supported install path.
 - **Arrangement is drawn but not yet per display (issue #3).** Both sides
   send their displays in `Hello` and the view draws the peer's real displays
-  at one scale, so you can see how they sit. Still to do: let each display be
-  placed on its own, and make edge crossing pick the local and remote display
-  from that arrangement (it still uses one edge and a position along it).
-  Windows sends no displays yet.
+  at one scale. The host owns the arrangement: it sends its edge in `Hello`
+  and a client shows the opposite side and cannot drag it (the client's own
+  `edge` setting is not used to run a session). Still to do: place each
+  display on its own, and make edge crossing pick the local and remote
+  display from that arrangement (it still uses one edge and a position along
+  it). Windows sends no displays yet.
 - **No automated end-to-end test** (two processes, simulated network);
   input capture/injection has only been verified by hand.
 
