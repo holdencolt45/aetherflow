@@ -631,7 +631,14 @@ impl WaylandInjector {
 
 impl Drop for WaylandInjector {
     fn drop(&mut self) {
-        let state = self.state.lock().unwrap();
+        // A poisoned lock during process teardown must not panic again.
+        // panic-in-cleanup is an abort -- see WaylandClipboard::drop, which
+        // hit this same failure mode. Recover the guard instead of
+        // unwrapping so the FFI teardown below still runs.
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         unsafe {
             if !state.pointer.is_null() {
                 aether_pointer_destroy(state.pointer);

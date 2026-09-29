@@ -107,12 +107,13 @@ fn style(style: &mut egui::Style) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.interact_size.y = 28.0;
-    style.spacing.text_edit_width = 330.0;
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(22.0));
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
-    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
+    style.spacing.text_edit_width = 220.0;
+    style.spacing.combo_width = 160.0;
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(11.5));
 }
 
 fn load_machine() -> Option<(egui::Visuals, egui::Theme)> {
@@ -237,11 +238,12 @@ fn load_text(text: &str) -> Option<(egui::Visuals, egui::Theme)> {
     visuals.selection.bg_fill = mix(bg, accent, 0.45);
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
     let _ = selection;
+    // Secondary text: clearly lighter than body text, still readable.
+    visuals.weak_text_color = Some(mix(fg, bg, 0.35));
 
     let text = Stroke::new(1.0_f32, fg);
     let weak_stroke = Stroke::new(1.0_f32, weak);
     let muted_stroke = Stroke::new(1.0_f32, muted);
-    let on_accent = Stroke::new(1.0_f32, on(accent));
     let radius = CornerRadius::same(6);
 
     visuals.widgets.noninteractive.fg_stroke = weak_stroke;
@@ -258,7 +260,9 @@ fn load_text(text: &str) -> Option<(egui::Visuals, egui::Theme)> {
     visuals.widgets.hovered.weak_bg_fill = mix(lighter, accent, 0.25);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
 
-    visuals.widgets.active.fg_stroke = on_accent;
+    // egui draws "strong" text in this colour, so it must read on the
+    // window background, not only on the accent.
+    visuals.widgets.active.fg_stroke = text;
     visuals.widgets.active.bg_fill = accent;
     visuals.widgets.active.weak_bg_fill = accent;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
@@ -331,29 +335,70 @@ fn macos_is_dark() -> bool {
 fn load_macos() -> Option<(egui::Visuals, egui::Theme)> {
     let dark = macos_is_dark();
     let accent = macos_accent().unwrap_or(Color32::from_rgb(10, 132, 255));
-    let mut text = String::new();
-    text.push_str(&format!("mode = \"{}\"\n", if dark { "dark" } else { "light" }));
-    text.push_str(&format!(
-        "background = \"#{:02x}{:02x}{:02x}\"\n",
-        if dark { 28 } else { 246 },
-        if dark { 28 } else { 246 },
-        if dark { 30 } else { 246 }
-    ));
-    text.push_str(&format!(
-        "foreground = \"#{:02x}{:02x}{:02x}\"\n",
-        if dark { 236 } else { 28 },
-        if dark { 236 } else { 28 },
-        if dark { 236 } else { 30 }
-    ));
-    text.push_str(&format!(
-        "accent = \"#{:02x}{:02x}{:02x}\"\n",
+    // System Settings: grouped rows on a slightly darker window.
+    let (bg, group, well, separator, fg, secondary) = if dark {
+        ("#1e1e1e", "#2c2c2e", "#161616", "#3d3d40", "#ececec", "#98989d")
+    } else {
+        ("#ececec", "#fbfbfb", "#e1e1e1", "#d5d5d7", "#1d1d1f", "#6e6e73")
+    };
+    let (red, yellow, green) = if dark {
+        ("#ff453a", "#ff9f0a", "#32d74b")
+    } else {
+        ("#ff3b30", "#ff9500", "#28cd41")
+    };
+    let text = format!(
+        "mode = \"{}\"\nbackground = \"{bg}\"\nforeground = \"{fg}\"\n\
+         lighter_background = \"{group}\"\ndarker_background = \"{well}\"\n\
+         muted = \"{separator}\"\ndark_foreground = \"{secondary}\"\n\
+         red = \"{red}\"\nyellow = \"{yellow}\"\ngreen = \"{green}\"\n\
+         accent = \"#{:02x}{:02x}{:02x}\"\n",
+        if dark { "dark" } else { "light" },
         accent.r(),
         accent.g(),
         accent.b()
-    ));
-    let path = std::env::temp_dir().join("aetherflow-macos-theme.toml");
-    std::fs::write(&path, text).ok()?;
-    load(&path)
+    );
+    let (mut visuals, theme) = load_text(&text)?;
+    // Controls are grey on grey, not accent-outlined.
+    let control = if dark {
+        Color32::from_rgb(0x48, 0x48, 0x4a)
+    } else {
+        Color32::from_rgb(0xe3, 0xe3, 0xe6)
+    };
+    for w in [&mut visuals.widgets.inactive, &mut visuals.widgets.open] {
+        w.bg_fill = control;
+        w.weak_bg_fill = control;
+        w.bg_stroke = Stroke::NONE;
+    }
+    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    visuals.widgets.hovered.bg_fill = mix(control, accent, 0.12);
+    visuals.widgets.hovered.weak_bg_fill = mix(control, accent, 0.12);
+    visuals.extreme_bg_color = if dark {
+        Color32::from_rgb(0x1c, 0x1c, 0x1e)
+    } else {
+        Color32::WHITE
+    };
+    Some((visuals, theme))
+}
+
+/// Use San Francisco, the macOS system font, when the system has it.
+pub fn install_fonts(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        let mut add = |name: &str, path: &str, family: egui::FontFamily| {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                fonts.families.entry(family).or_default().insert(0, name.into());
+            }
+        };
+        add("sf", "/System/Library/Fonts/SFNS.ttf", egui::FontFamily::Proportional);
+        add("sf-mono", "/System/Library/Fonts/SFNSMono.ttf", egui::FontFamily::Monospace);
+        ctx.set_fonts(fonts);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = ctx;
 }
 
 #[cfg(target_os = "macos")]

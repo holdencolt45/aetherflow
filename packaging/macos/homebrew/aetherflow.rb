@@ -8,6 +8,8 @@ class Aetherflow < Formula
 
   def install
     bin.install "aetherflow"
+    # NSPasteboard helper, found beside the binary; needed for image clipboard.
+    bin.install "clipboard-tool"
     # Create the LaunchAgent for background service
     (libexec.parent + "Library/LaunchAgents").mkpath
     (libexec.parent + "Library/LaunchAgents").install "com.aetherflow.daemon.plist"

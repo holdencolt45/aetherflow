@@ -3,3 +3,4 @@
 .DS_Store
 *.swp
 packaging/macos/AetherFlow.app/Contents/MacOS/
+packaging/macos/AetherFlow.app/Contents/Resources/

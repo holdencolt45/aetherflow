@@ -6,13 +6,34 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 app="$root/packaging/macos/AetherFlow.app"
 bin="$root/target/release/aetherflow-gui"
-if [ ! -x "$bin" ]; then
-  echo "missing $bin — run: cargo build --release -p aetherflow-gui" >&2
-  exit 1
-fi
-mkdir -p "$app/Contents/MacOS"
+tool="$root/target/release/clipboard-tool"
+for f in "$bin" "$tool"; do
+  if [ ! -x "$f" ]; then
+    echo "missing $f — run: cargo build --release -p aetherflow-gui" >&2
+    exit 1
+  fi
+done
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$root/packaging/icons/macos/Aetherflow-color.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$bin" "$app/Contents/MacOS/aetherflow-gui"
-chmod +x "$app/Contents/MacOS/aetherflow-gui"
+# NSPasteboard helper; without it image copies never leave the Mac.
+cp "$tool" "$app/Contents/MacOS/clipboard-tool"
+chmod +x "$app/Contents/MacOS/aetherflow-gui" "$app/Contents/MacOS/clipboard-tool"
+# Sign the whole bundle so macOS sees one app (and one privacy grant).
+# With a stable local identity the privacy grants survive rebuilds; an
+# ad-hoc signature changes with every build and macOS forgets the grants.
+kc="$HOME/Library/Keychains/aetherflow-signing.keychain-db"
+pwfile="$HOME/.aetherflow-signing/pw"
+if [ -f "$kc" ] && [ -f "$pwfile" ]; then
+  security unlock-keychain -p "$(cat "$pwfile")" "$kc"
+  identity=$(security find-identity -p codesigning "$kc" | awk '/AetherFlow Local Signing/ {print $2; exit}')
+fi
+if [ -n "${identity:-}" ]; then
+  codesign --force --deep -s "$identity" --keychain "$kc" "$app"
+else
+  echo "No AetherFlow Local Signing identity; signing ad hoc (privacy grants reset on rebuild)." >&2
+  codesign --force --deep -s - "$app"
+fi
 echo "Built $app"
 echo "Drag AetherFlow.app to /Applications, open it once, then grant"
 echo "Accessibility and Input Monitoring to AetherFlow (not target/debug/aetherflow)"
