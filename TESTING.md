@@ -28,7 +28,7 @@ path. Read "What actually works" below before testing.
 | Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard (plain text) | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
 | Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
 | Multi-monitor edge handling | ✅ Fixed as part of the KDE host-support work (see git log `5def3fa`) |
-| Linux host: keyboard picker and direct reading (Logitech G815: volume wheel, G1-G5 as F13-F17) | ⚠️ Implemented and unit-tested. The probe on real hardware (2026-09-30) found the events; end-to-end on a client is being verified |
+| Linux host: keyboard picker and direct reading (Logitech G815: volume wheel, G1-G5 as F13-F17) | ✅ Verified 2026-09-30, KDE host to Hyprland client: Auto picks the G815; volume wheel changes the client only; G1-G5 arrive as F13-F17 with no digits (G1 seen on the client, all five forwarded by the host). Not yet pressed: play/pause, next, previous; mute's effect on the client |
 | GUI (`aetherflow-gui`) | ✅ Card layout, status pill, KDE theme support |
 
 ## Open work

@@ -61,14 +61,21 @@ the G-keys are forwarded.
 
 | Key | Sends | Forwarded |
 |---|---|---|
-| Volume wheel | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` on interface 1 | yes, probed; end-to-end check below |
-| Mute, play/pause, next, previous | the same interface's Consumer usages | not yet pressed on hardware |
-| G1 to G5 | nothing until HID++ software mode is on, then a notification per press (feature `0x8010`, mask `0x01`..`0x10`) | yes, as F13 to F17 |
+| Volume wheel | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` on interface 1 | yes, verified: 11 clicks on the KDE host raised a Hyprland client 40% to 95% and left the host's volume alone |
+| Mute | `KEY_MUTE`, same interface | forwarded (two presses logged); the client's state was not checked |
+| Play/pause, next, previous | the same interface's Consumer usages | not yet pressed on hardware |
+| G1 to G5 | its onboard profile types `1` to `5`; with HID++ software mode on it also sends a notification per press (feature `0x8010`, mask `0x01`..`0x10`) | yes, as F13 to F17, verified on the host for all five and on a Hyprland client for G1 |
 | M1 to M3, MR | not used | no |
 | Game Mode, backlight | handled by the keyboard | no |
 
-G-keys arrive on the other computer as F13 to F17, so bind them there
-(Hyprland: `bind = , F13, exec, ...`). The mapping is fixed for now.
+While the client has control the host puts the keyboard in HID++ host mode
+(onboard-profile feature `0x8100`, mode 2), which stops it typing the digits,
+and puts it back (mode 1) when control returns or the service stops. A
+crashed service can leave it in host mode; the G-keys then stay silent until
+the keyboard is replugged or the service starts and stops once.
+
+G-keys arrive on the other computer as F13 to F17, so bind them there. The
+mapping is fixed for now.
 
 ### Permissions
 
@@ -86,8 +93,7 @@ to everything typed on it. Without it the service logs
 "no permission to read /dev/input/eventN" once and the keyboard works as
 before, minus the extra keys.
 
-### Switching G-key mode
+### G-key software mode
 
-The host turns G-key software mode on when it starts reading the keyboard and
-off when the service stops. A crash leaves it on, which only means the G-keys
-stay silent, as they are by default.
+The host turns it on when it starts reading the keyboard and off when the
+service stops.
