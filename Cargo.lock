@@ -81,6 +81,7 @@ name = "aetherflow-gui"
 version = "0.1.0"
 dependencies = [
  "aetherflow",
+ "aetherflow-platform",
  "anyhow",
  "core-foundation 0.10.1",
  "eframe",
@@ -111,8 +112,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "serde",
  "tokio",
  "tokio-stream",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
