@@ -29,11 +29,13 @@ vendor = 0x046d
 products = [0xc33f]
 name_contains = ["g815"]
 skip_media = []
-# Linux host: read the keyboard's own device nodes. The volume wheel and
-# media keys then reach the client even where the desktop keeps them for
-# itself, and G1 to G5 (silent until switched on over HID++) arrive as F13
-# to F17. Probed on hardware 2026-09-30; see docs/keyboards.md.
+# Linux host: read the keyboard's own device nodes, so the volume wheel and
+# media keys reach the client even where the desktop keeps them for itself.
+# `gkeys` is 0 on purpose. Forwarding G1 to G5 needs the keyboard in HID++
+# host mode, which also turns off its backlight profile; the lighting is left
+# alone. The G-keys type 1 to 5 as they do on their own. Probed on hardware
+# 2026-09-30; see docs/keyboards.md.
 direct = true
 media_interface = 1
-gkeys = 5
-notes = "Media keys on USB interface 1, G-keys over HID++ on its hidraw node."
+gkeys = 0
+notes = "Media keys on USB interface 1. G-keys and lighting are left to the keyboard."

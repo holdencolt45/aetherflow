@@ -223,7 +223,8 @@ mod tests {
         let p = resolve(AUTO, &[kb]);
         assert_eq!(p.id, "logitech-g815");
         assert!(p.direct);
-        assert_eq!(p.gkeys, 5);
+        // The G-keys and the lighting are left to the keyboard.
+        assert_eq!(p.gkeys, 0);
         assert_eq!(p.media_interface, 1);
     }
 
