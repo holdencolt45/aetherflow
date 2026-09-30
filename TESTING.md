@@ -24,7 +24,7 @@ path. Read "What actually works" below before testing.
 | Host capture via the InputCapture portal | ✅ Used automatically on Hyprland (or with `AETHERFLOW_FORCE_PORTAL=1`); live-verified Hyprland → KDE |
 | Live two-machine test: KDE Plasma host, Hyprland client | ✅ Verified 2026-09-29 on `linux-handoff` (`afc5c00`), both machines running the GUI service: edge crossing on both monitors and both edges, return, typing, scroll, Num Lock and Caps Lock sync, file and text clipboard in both directions, trackpad use mid-session, and the client reconnecting by itself after a host restart. The uinput client's stale-position gap is not exercised by this pairing (Hyprland uses the real pointer) |
 | Wayland: clipboard (`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` on compositors that only implement the older wlr protocol) | ✅ Works both directions, verified against the system clipboard on both Hyprland (`zwlr_`) and KDE/KWin (`ext_`) |
-| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, and Caps Lock sync are on branch `mac-handoff-parity`, compile-checked only |
+| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, and Caps Lock sync are on branch `mac-handoff-parity-2`, compile-checked only |
 | Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard (plain text) | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
 | Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
 | Multi-monitor edge handling | ✅ Fixed as part of the KDE host-support work (see git log `5def3fa`) |
@@ -41,14 +41,31 @@ something; if an item is done, move it into the table above.
   `InputCapture::release`, and a Windows host does not capture scroll.
   Mac and Linux have these; the geometry is shared in
   `aetherflow_platform::entry`.
-- **Mac on real hardware.** The `mac-handoff-parity` branch has never run
-  on a Mac.
+- **Mac on real hardware -- next step.** Branch `mac-handoff-parity-2`
+  (rebased onto `main` after PR #2; it replaces `mac-handoff-parity`,
+  which is stale) has never run on a Mac; it is only compile-checked for
+  `aarch64-apple-darwin`. To test: build it on the Mac, grant
+  Accessibility and Input Monitoring to the app, then check, Mac as
+  client and as host: crossing at several heights on the edge, return
+  by pushing back, Caps Lock following the host, typing and scroll, and
+  dragging with a button held. Return-to-host on a Mac host uses
+  `main`'s `release_req` path (already hardware-tested); the branch's
+  client-side placement, return and Caps Lock are the unproven parts.
+  Open a PR from the branch once it has run. To cross-check from Linux,
+  `build.rs` needs `swiftc`: put a stub on `PATH`, then
+  `cargo check -p aetherflow-platform-macos --target aarch64-apple-darwin --features blake3/pure`.
+- **Test the reverse Linux direction** (Hyprland host, KDE client). Only
+  KDE host to Hyprland client has been run live (2026-09-29). This is the
+  path that exercises the two uinput-client items below.
 - **uinput client ignores two settings:** "Number pad" and "Flatten Mac
   pointer acceleration" only apply to the Hyprland injector.
 - **uinput client position goes stale** if this machine's own mouse moves
   mid-session, until the next crossing.
 - **GNOME** is refused by the installer: untested, though its pieces
   (portal host, uinput client) exist. **COSMIC** needs its own driver.
+- **Firewall check is untested with firewalld.** The installer prints
+  the `ufw` and `firewalld` commands for a host; only `ufw` has run on a
+  real machine.
 - **Hyprland regression** is not reported upstream
   (`CInputManager::isConstrained` ignores non-window surfaces since 0.55).
 - **Shared folder sync** is lightly exercised across real machines.
