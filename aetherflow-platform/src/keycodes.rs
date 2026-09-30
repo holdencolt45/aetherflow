@@ -25,7 +25,7 @@
 /// Linux evdev keycode (`linux/input-event-codes.h` `KEY_*` constants) for
 /// a HID usage ID, as consumed/produced by `zwp_virtual_keyboard_v1` and
 /// libinput on Wayland.
-pub fn hid_to_evdev(hid_usage: u32) -> Option<u32> {
+fn hid_to_evdev_keyboard(hid_usage: u32) -> Option<u32> {
     Some(match hid_usage {
         0x04 => 30, // KEY_A
         0x05 => 48, // KEY_B
@@ -130,7 +130,7 @@ pub fn hid_to_evdev(hid_usage: u32) -> Option<u32> {
 /// Inverse of [`hid_to_evdev`], for the Wayland capture side once a real
 /// keyboard-capture mechanism exists there (see this crate's module doc
 /// for why that's not implemented yet).
-pub fn evdev_to_hid(evdev_code: u32) -> Option<u32> {
+fn evdev_to_hid_keyboard(evdev_code: u32) -> Option<u32> {
     // Small table, built by inverting hid_to_evdev's match arms by hand
     // rather than at runtime -- kept in sync manually; a unit test below
     // asserts the two tables round-trip for every entry.
@@ -235,7 +235,7 @@ pub fn evdev_to_hid(evdev_code: u32) -> Option<u32> {
 
 /// Windows Virtual-Key code (`winuser.h` `VK_*` constants) for a HID usage
 /// ID, as consumed/produced by `SendInput`/`WH_KEYBOARD_LL`.
-pub fn hid_to_vk(hid_usage: u32) -> Option<u32> {
+fn hid_to_vk_keyboard(hid_usage: u32) -> Option<u32> {
     Some(match hid_usage {
         0x04..=0x1D => 0x41 + (hid_usage - 0x04), // A-Z: VK_A=0x41..VK_Z=0x5A
         0x1E..=0x26 => 0x31 + (hid_usage - 0x1E),  // 1-9: VK_1=0x31..VK_9=0x39
@@ -275,7 +275,7 @@ pub fn hid_to_vk(hid_usage: u32) -> Option<u32> {
 }
 
 /// Inverse of [`hid_to_vk`], for the Windows `WH_KEYBOARD_LL` capture side.
-pub fn vk_to_hid(vk_code: u32) -> Option<u32> {
+fn vk_to_hid_keyboard(vk_code: u32) -> Option<u32> {
     Some(match vk_code {
         0x41..=0x5A => 0x04 + (vk_code - 0x41), // A-Z
         0x31..=0x39 => 0x1E + (vk_code - 0x31), // 1-9
@@ -521,6 +521,35 @@ pub fn macos_to_hid(keycode: u16) -> Option<u32> {
         0x41 => 0x63,
         _ => return None,
     })
+}
+
+/// Linux evdev keycode for a wire `hid_usage`: a keyboard usage or, above 16
+/// bits, a media key (see `consumer`).
+pub fn hid_to_evdev(hid_usage: u32) -> Option<u32> {
+    if crate::consumer::is_wire(hid_usage) {
+        crate::consumer::wire_to_evdev(hid_usage)
+    } else {
+        hid_to_evdev_keyboard(hid_usage)
+    }
+}
+
+/// The wire `hid_usage` for a Linux evdev keycode, including media keys.
+pub fn evdev_to_hid(evdev_code: u32) -> Option<u32> {
+    evdev_to_hid_keyboard(evdev_code).or_else(|| crate::consumer::evdev_to_wire(evdev_code))
+}
+
+/// Windows virtual-key code for a wire `hid_usage`, including media keys.
+pub fn hid_to_vk(hid_usage: u32) -> Option<u32> {
+    if crate::consumer::is_wire(hid_usage) {
+        crate::consumer::wire_to_vk(hid_usage)
+    } else {
+        hid_to_vk_keyboard(hid_usage)
+    }
+}
+
+/// The wire `hid_usage` for a Windows virtual-key code, including media keys.
+pub fn vk_to_hid(vk_code: u32) -> Option<u32> {
+    vk_to_hid_keyboard(vk_code).or_else(|| crate::consumer::vk_to_wire(vk_code))
 }
 
 #[cfg(test)]

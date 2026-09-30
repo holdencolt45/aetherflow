@@ -175,6 +175,7 @@ pub trait Clipboard: Send + Sync {
 
 pub mod entry;
 pub mod keyboard_layout;
+pub mod consumer;
 pub mod keycodes;
 pub mod stub;
 pub use stub::PlatformStub;
