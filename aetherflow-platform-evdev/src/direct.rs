@@ -192,6 +192,22 @@ fn pump(
             None => warn!("keyboard {}: it has no G-keys to switch on", profile.id),
         }
     }
+    // While the peer has control the keyboard must stop typing what its own
+    // profile says for the G-keys (the G815 types 1 to 5), or the peer gets
+    // both the digit and the F-key. Its own mode is restored on the way out.
+    let mut onboard = None; // (feature index, the mode it was in)
+    if gkey_feature.is_some() {
+        if let Some(p) = pad.as_mut() {
+            onboard = match p.find_feature(hidpp::FEATURE_ONBOARD_PROFILES) {
+                Ok(Some(index)) => p.onboard_mode(index).ok().map(|mode| (index, mode)),
+                _ => None,
+            };
+            if onboard.is_none() {
+                warn!("keyboard {}: cannot read its mode; the G-keys may also type digits", profile.id);
+            }
+        }
+    }
+    let mut in_host_mode = false;
     info!(
         "reading {} directly: media={} g-keys={}",
         found.kb.name,
@@ -204,6 +220,18 @@ fn pump(
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::SeqCst) {
             let want = captured.load(Ordering::SeqCst);
+            if let (Some(p), Some((index, original))) = (pad.as_mut(), onboard) {
+                if want != in_host_mode {
+                    let mode = if want { hidpp::MODE_HOST } else { original };
+                    match p.set_onboard_mode(index, mode) {
+                        Ok(()) => in_host_mode = want,
+                        Err(e) => {
+                            warn!("keyboard {}: could not change its mode: {e}", profile.id);
+                            in_host_mode = want; // do not retry every poll
+                        }
+                    }
+                }
+            }
             if let Some(dev) = media.as_mut() {
                 if want != grabbed {
                     let r = if want { dev.grab() } else { dev.ungrab() };
@@ -264,6 +292,11 @@ fn pump(
     })();
 
     // Hand the G-keys back to the keyboard, and the media keys to the host.
+    if let (Some(p), Some((index, original))) = (pad.as_mut(), onboard) {
+        if in_host_mode {
+            let _ = p.set_onboard_mode(index, original);
+        }
+    }
     if let (Some(p), Some(index)) = (pad.as_mut(), gkey_feature) {
         let _ = p.set_gkey_software_mode(index, false);
     }
@@ -292,6 +325,7 @@ fn send(tx: &UnboundedSender<CaptureEvent>, captured: &AtomicBool, hid_usage: u3
         return;
     }
     let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+    info!(hid_usage = format_args!("{hid_usage:#x}"), pressed, "direct key forwarded");
     let _ = tx.send(CaptureEvent::Key { hid_usage, state });
 }
 

@@ -24,6 +24,11 @@ const DEVICE_INDEX: u8 = 0xFF;
 const SOFTWARE_ID: u8 = 0x07;
 
 pub const FEATURE_GKEY: u16 = 0x8010;
+pub const FEATURE_ONBOARD_PROFILES: u16 = 0x8100;
+/// The keyboard applies its stored profile: G-keys type what it was set to.
+pub const MODE_ONBOARD: u8 = 1;
+/// The keyboard leaves its stored profile alone; software decides what keys do.
+pub const MODE_HOST: u8 = 2;
 
 /// A request to a feature's function.
 pub fn request(feature_index: u8, function: u8, params: &[u8]) -> [u8; REPORT_LEN] {
@@ -163,6 +168,23 @@ impl Hidpp {
         Ok(feature_index(&reply))
     }
 
+    /// Whether the keyboard is in [`MODE_ONBOARD`] or [`MODE_HOST`].
+    pub fn onboard_mode(&mut self, feature_index: u8) -> io::Result<u8> {
+        let reply = self.transact(&request(feature_index, 2, &[]))?;
+        if is_error(&reply) || reply.len() < 5 {
+            return Err(io::Error::other("the keyboard would not say which mode it is in"));
+        }
+        Ok(reply[4])
+    }
+
+    pub fn set_onboard_mode(&mut self, feature_index: u8, mode: u8) -> io::Result<()> {
+        let reply = self.transact(&request(feature_index, 1, &[mode]))?;
+        if is_error(&reply) {
+            return Err(io::Error::other("the keyboard refused the mode change"));
+        }
+        Ok(())
+    }
+
     /// Switch the G-keys between software mode (reported here, not silent)
     /// and the keyboard's own.
     pub fn set_gkey_software_mode(&mut self, feature_index: u8, on: bool) -> io::Result<()> {
@@ -190,6 +212,14 @@ mod tests {
         let m = feature_lookup(0x8010);
         assert_eq!(&m[..6], &[0x11, 0xFF, 0x00, 0x07, 0x80, 0x10]);
         assert_eq!(m.len(), 20);
+    }
+
+    #[test]
+    fn a_mode_change_is_function_one_of_the_onboard_feature() {
+        let m = request(17, 1, &[MODE_HOST]);
+        assert_eq!(&m[..5], &[0x11, 0xFF, 0x11, 0x17, 0x02]);
+        // Reading the mode is function two, no parameters.
+        assert_eq!(request(17, 2, &[])[3], 0x27);
     }
 
     #[test]
