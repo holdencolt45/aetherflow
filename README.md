@@ -2,6 +2,8 @@
 
 Share one keyboard and mouse between this computer and another.
 
+How it works, the roles, pairing and the code layout are in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md). What has been tested, and what is still open, is in [TESTING.md](TESTING.md).
+
 ## Linux
 
 The window is `aetherflow-gui`. After install it is on the app menu as AetherFlow.
