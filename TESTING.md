@@ -1,6 +1,6 @@
 # AetherFlow — Testing Guide
 
-**State of the project as of 2026-09-27 (see Open work below): M1 + M2 complete on Wayland, plus
+**State of the project as of 2026-09-29 (see Open work below): M1 + M2 complete on Wayland, plus
 a real macOS driver, a real Windows driver, and a KDE/uinput fallback for
 compositors that don't expose wlroots' virtual-pointer/virtual-keyboard
 protocols (KWin).** Cross-machine mouse/keyboard sharing is expected to
@@ -22,6 +22,7 @@ path. Read "What actually works" below before testing.
 | KDE/KWin client: pointer placed on the entry edge, push back returns control, Caps Lock follows the host | ✅ Works — absolute uinput pointer, position tracked against the monitor layout; live-verified Hyprland → KDE |
 | Wayland: edge capture (layer-shell surface + pointer-constraints lock + relative-pointer motion) | ✅ Works on KDE/KWin (live-verified as host). ❌ Not used on Hyprland 0.55+, which reports the lock but never enforces it for a layer surface |
 | Host capture via the InputCapture portal | ✅ Used automatically on Hyprland (or with `AETHERFLOW_FORCE_PORTAL=1`); live-verified Hyprland → KDE |
+| Live two-machine test: KDE Plasma host, Hyprland client | ✅ Verified 2026-09-29 on `linux-handoff` (`afc5c00`), both machines running the GUI service: edge crossing on both monitors and both edges, return, typing, scroll, Num Lock and Caps Lock sync, file and text clipboard in both directions, trackpad use mid-session, and the client reconnecting by itself after a host restart. The uinput client's stale-position gap is not exercised by this pairing (Hyprland uses the real pointer) |
 | Wayland: clipboard (`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` on compositors that only implement the older wlr protocol) | ✅ Works both directions, verified against the system clipboard on both Hyprland (`zwlr_`) and KDE/KWin (`ext_`) |
 | macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, and Caps Lock sync are on branch `mac-handoff-parity`, compile-checked only |
 | Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard (plain text) | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
@@ -154,6 +155,8 @@ cargo run -p aetherflow -- connect --host <PEER_IP> --port 24800 --peer machine-
 ```
 
 ### If it fails
+
+- **Using the GUI service instead of the CLI:** the GUI's default listen port is **24801**, not 24800, and its role and edge come from `~/.local/share/aetherflow/gui.toml` (check `role` is `Host` on the machine with the keyboard). If a connect hangs and never completes (stuck in `SYN-SENT`, as opposed to "refused"), a firewall such as `ufw` is dropping the port.
 
 - **Connection refused / timeout**: check the firewall on machine A allows
   the port (`sudo ufw allow 24800/tcp` or equivalent), and that both
