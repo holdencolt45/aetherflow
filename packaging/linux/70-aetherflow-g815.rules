@@ -1,0 +1,6 @@
+# Let the logged-in desktop user read the Logitech G815's input and hidraw
+# nodes, so AetherFlow can see its media and G1-G5 keys and (later) talk HID++.
+# Scoped to this one keyboard (046d:c33f) on purpose: read access to a
+# keyboard is read access to everything typed on it.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c33f", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c33f", TAG+="uaccess"

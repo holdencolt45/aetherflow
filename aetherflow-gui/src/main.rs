@@ -34,8 +34,8 @@ const LOG_CAP: usize = 500;
 const SERVICE_POLL: Duration = Duration::from_secs(2);
 
 /// The keyboard profile picker does something only where the host reports
-/// its keyboards, which is macOS today.
-const KEYBOARD_PICKER: bool = cfg!(target_os = "macos");
+/// its keyboards: macOS and Linux.
+const KEYBOARD_PICKER: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 const ICON_PNG: &[u8] = if cfg!(target_os = "macos") {
     include_bytes!("../assets/icon-macos-256.png")

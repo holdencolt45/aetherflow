@@ -13,6 +13,9 @@ pub const AUTO: &str = "auto";
 /// Setting value and profile id: standard behaviour for any keyboard.
 pub const GENERIC: &str = "generic";
 
+/// G-keys are sent as F13 onward; eight fit before the table runs out.
+pub const G_KEY_LIMIT: u32 = 8;
+
 /// A keyboard that is attached to this machine, as the OS reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detected {
@@ -34,8 +37,25 @@ pub struct Profile {
     /// Media keys (wire values) this keyboard leaves on the host.
     #[serde(default)]
     pub skip_media: Vec<u32>,
+    /// The host reads this keyboard's own device nodes (Linux only) instead
+    /// of relying on what the desktop hands an application. That is how its
+    /// media keys get past desktop shortcuts, and how keys the desktop never
+    /// sees, such as G-keys, reach the client.
+    #[serde(default)]
+    pub direct: bool,
+    /// USB interface that carries this keyboard's media keys when `direct`.
+    #[serde(default = "default_media_interface")]
+    pub media_interface: u8,
+    /// Number of programmable G-keys, switched on over HID++ when `direct`.
+    /// G1 is sent as F13, G2 as F14, and so on.
+    #[serde(default)]
+    pub gkeys: u8,
     #[serde(default)]
     pub notes: String,
+}
+
+fn default_media_interface() -> u8 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -53,6 +73,9 @@ impl Profile {
             products: Vec::new(),
             name_contains: Vec::new(),
             skip_media: Vec::new(),
+            direct: false,
+            media_interface: default_media_interface(),
+            gkeys: 0,
             notes: "Standard behaviour for any keyboard.".into(),
         }
     }
@@ -88,6 +111,12 @@ pub fn parse(text: &str) -> Result<Vec<Profile>, String> {
         }
         if p.vendor == 0 {
             return Err(format!("profile {:?} needs a vendor", p.id));
+        }
+        if p.gkeys as u32 > G_KEY_LIMIT {
+            return Err(format!("profile {:?} has more G-keys than F13 to F20 can carry", p.id));
+        }
+        if p.gkeys > 0 && !p.direct {
+            return Err(format!("profile {:?} has G-keys but is not direct", p.id));
         }
     }
     Ok(file.keyboard)
@@ -182,6 +211,36 @@ mod tests {
         p.skip_media.push(crate::consumer::MUTE);
         assert!(!p.forwards(crate::consumer::MUTE));
         assert!(p.forwards(crate::consumer::VOLUME_UP));
+    }
+
+    #[test]
+    fn the_g815_is_found_by_auto_and_reads_its_own_device() {
+        let kb = Detected {
+            vendor: 0x046d,
+            product: 0xc33f,
+            name: "Logitech G815 RGB MECHANICAL GAMING KEYBOARD".into(),
+        };
+        let p = resolve(AUTO, &[kb]);
+        assert_eq!(p.id, "logitech-g815");
+        assert!(p.direct);
+        assert_eq!(p.gkeys, 5);
+        assert_eq!(p.media_interface, 1);
+    }
+
+    #[test]
+    fn direct_reading_is_off_unless_a_profile_asks() {
+        assert!(!profiles()[0].direct);
+        assert!(!find("logitech-mx-keys-s-mac").unwrap().direct);
+    }
+
+    #[test]
+    fn g_keys_need_direct_reading() {
+        let text = "[[keyboard]]\nid=\"a\"\nname=\"x\"\nvendor=1\ngkeys=3\n";
+        assert!(parse(text).is_err());
+        let ok = "[[keyboard]]\nid=\"a\"\nname=\"x\"\nvendor=1\ngkeys=3\ndirect=true\n";
+        assert_eq!(parse(ok).unwrap()[0].gkeys, 3);
+        let many = "[[keyboard]]\nid=\"a\"\nname=\"x\"\nvendor=1\ngkeys=9\ndirect=true\n";
+        assert!(parse(many).is_err());
     }
 
     #[test]

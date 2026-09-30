@@ -45,3 +45,49 @@ acting on the Mac while control is on the other machine.
 
 Related work: Omarchy has Linux support for the regular, S and Mini MX Keys
 but leaves out the "for Mac" version (omacom/omarchy#8610).
+
+## Logitech G815 (clicky), on a Linux host
+
+Vendor `0x046d`, product `0xc33f`, USB. Probed on a KDE Plasma host
+(CachyOS) on 2026-09-30. The profile is `logitech-g815`; Auto picks it when
+the keyboard is connected.
+
+The keyboard is two USB interfaces. Interface 0 is the typing keys and goes
+through the desktop like any keyboard. Interface 1 carries the volume wheel
+and media keys, and the HID++ channel used for the G-keys. A profile marked
+`direct` makes the host read those itself, only while it controls the other
+computer: the media keys are taken so they do not also act on the host, and
+the G-keys are forwarded.
+
+| Key | Sends | Forwarded |
+|---|---|---|
+| Volume wheel | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` on interface 1 | yes, probed; end-to-end check below |
+| Mute, play/pause, next, previous | the same interface's Consumer usages | not yet pressed on hardware |
+| G1 to G5 | nothing until HID++ software mode is on, then a notification per press (feature `0x8010`, mask `0x01`..`0x10`) | yes, as F13 to F17 |
+| M1 to M3, MR | not used | no |
+| Game Mode, backlight | handled by the keyboard | no |
+
+G-keys arrive on the other computer as F13 to F17, so bind them there
+(Hyprland: `bind = , F13, exec, ...`). The mapping is fixed for now.
+
+### Permissions
+
+A user cannot read a keyboard's device nodes by default. Install the udev
+rule once, as root, and unplug and replug or run the trigger:
+
+```
+sudo install -m644 packaging/linux/70-aetherflow-g815.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=input --subsystem-match=hidraw
+```
+
+The rule names this keyboard only: read access to a keyboard is read access
+to everything typed on it. Without it the service logs
+"no permission to read /dev/input/eventN" once and the keyboard works as
+before, minus the extra keys.
+
+### Switching G-key mode
+
+The host turns G-key software mode on when it starts reading the keyboard and
+off when the service stops. A crash leaves it on, which only means the G-keys
+stay silent, as they are by default.

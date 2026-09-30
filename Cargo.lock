@@ -30,6 +30,7 @@ version = "0.1.0"
 dependencies = [
  "aetherflow-core",
  "aetherflow-platform",
+ "aetherflow-platform-evdev",
  "aetherflow-platform-macos",
  "aetherflow-platform-portal",
  "aetherflow-platform-uinput",
@@ -116,6 +117,21 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "toml",
+ "tracing",
+]
+
+[[package]]
+name = "aetherflow-platform-evdev"
+version = "0.1.0"
+dependencies = [
+ "aetherflow-platform",
+ "anyhow",
+ "async-trait",
+ "evdev",
+ "futures",
+ "libc",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 

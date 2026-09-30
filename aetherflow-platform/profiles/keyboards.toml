@@ -21,3 +21,19 @@ products = [0xb37c]
 name_contains = ["mx keys s mac"]
 skip_media = []
 notes = "Verified 2026-09-30. Volume, playback and brightness forward; the F3/F4 backlight keys and Easy-Switch keys are handled by the keyboard."
+
+[[keyboard]]
+id = "logitech-g815"
+name = "Logitech G815 (clicky)"
+vendor = 0x046d
+products = [0xc33f]
+name_contains = ["g815"]
+skip_media = []
+# Linux host: read the keyboard's own device nodes. The volume wheel and
+# media keys then reach the client even where the desktop keeps them for
+# itself, and G1 to G5 (silent until switched on over HID++) arrive as F13
+# to F17. Probed on hardware 2026-09-30; see docs/keyboards.md.
+direct = true
+media_interface = 1
+gkeys = 5
+notes = "Media keys on USB interface 1, G-keys over HID++ on its hidraw node."

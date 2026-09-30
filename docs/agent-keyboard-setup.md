@@ -83,11 +83,12 @@ records the result in `docs/keyboards.md`.
 
 ## Known gaps
 
-- There is no Linux or Windows host survey. A keyboard on one of those hosts
-  needs that written first.
+- There is no Linux or Windows host survey command. On Linux read the raw
+  events yourself (evdev on the keyboard's second interface, and its hidraw
+  node for HID++ vendor keys), as was done for the G815.
 - Search (Consumer `0x221`) and Do Not Disturb (Generic Desktop `0x9B`) are
   in the table but are not yet forwarded from the Mac host. Do Not Disturb
   has no key on any platform's tables.
-- The picker (Settings, Keyboard) exists on a Mac host only. Linux and
-  Windows hosts have no keyboard detection yet, so profiles have no effect
-  there.
+- The picker (Settings, Keyboard) works on Mac and Linux hosts. Windows
+  has no keyboard detection yet, so profiles have no effect there. On Linux
+  only a profile with `direct = true` changes behaviour.
