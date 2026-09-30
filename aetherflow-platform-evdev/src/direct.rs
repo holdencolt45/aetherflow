@@ -163,7 +163,11 @@ fn pump(
     stop: &AtomicBool,
 ) -> Result<()> {
     let mut media = match &found.media {
-        Some(path) => Some(evdev::Device::open(path).map_err(|e| denied(path, e))?),
+        Some(path) => {
+            let dev = evdev::Device::open(path).map_err(|e| denied(path, e))?;
+            set_nonblocking(dev.as_raw_fd())?;
+            Some(dev)
+        }
         None => None,
     };
     let mut pad = match &found.hidpp {
@@ -220,14 +224,22 @@ fn pump(
             if fds.iter().any(|f| f.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0) {
                 anyhow::bail!("the keyboard was unplugged");
             }
+            // Only the descriptors that woke the poll are read: a read on a
+            // device with nothing waiting must never be allowed to stall.
             if let Some(dev) = media.as_mut() {
-                for ev in dev.fetch_events()? {
-                    if ev.event_type() != evdev::EventType::KEY || ev.value() > 1 {
-                        continue; // not a key, or autorepeat (the client repeats a held key)
+                match dev.fetch_events() {
+                    Ok(events) => {
+                        for ev in events {
+                            if ev.event_type() != evdev::EventType::KEY || ev.value() > 1 {
+                                continue; // not a key, or autorepeat (the client repeats a held key)
+                            }
+                            if let Some(hid) = keycodes::evdev_to_hid(ev.code() as u32) {
+                                send(tx, captured, hid, ev.value() == 1);
+                            }
+                        }
                     }
-                    if let Some(hid) = keycodes::evdev_to_hid(ev.code() as u32) {
-                        send(tx, captured, hid, ev.value() == 1);
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
             if let (Some(p), Some(index)) = (pad.as_mut(), gkey_feature) {
@@ -254,6 +266,17 @@ fn pump(
         }
     }
     result
+}
+
+fn set_nonblocking(fd: i32) -> Result<()> {
+    // SAFETY: fcntl on a descriptor this process owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
 }
 
 fn send(tx: &UnboundedSender<CaptureEvent>, captured: &AtomicBool, hid_usage: u32, pressed: bool) {
