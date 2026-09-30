@@ -238,6 +238,9 @@ pub fn peer_fingerprint(data_dir: &Path, name: &str) -> Result<String> {
 /// Spawn a session on `rt`. Do not call this from inside that runtime's
 /// worker if the caller is also driving a GUI on the same thread.
 pub fn spawn_session(cfg: SessionConfig, rt: &tokio::runtime::Handle) -> SessionHandle {
+    // Off unless AETHERFLOW_KEY_SURVEY is set: logs what the attached keyboards send.
+    #[cfg(target_os = "macos")]
+    aetherflow_platform_macos::start_key_survey();
     let cancel = CancellationToken::new();
     let initial = match cfg.mode {
         LinkMode::Listen => SessionPhase::Listening {

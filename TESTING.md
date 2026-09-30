@@ -24,7 +24,7 @@ path. Read "What actually works" below before testing.
 | Host capture via the InputCapture portal | ✅ Used automatically on Hyprland (or with `AETHERFLOW_FORCE_PORTAL=1`); live-verified Hyprland → KDE |
 | Live two-machine test: KDE Plasma host, Hyprland client | ✅ Verified 2026-09-29 on `linux-handoff` (`afc5c00`), both machines running the GUI service: edge crossing on both monitors and both edges, return, typing, scroll, Num Lock and Caps Lock sync, file and text clipboard in both directions, trackpad use mid-session, and the client reconnecting by itself after a host restart. The uinput client's stale-position gap is not exercised by this pairing (Hyprland uses the real pointer) |
 | Wayland: clipboard (`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` on compositors that only implement the older wlr protocol) | ✅ Works both directions, verified against the system clipboard on both Hyprland (`zwlr_`) and KDE/KWin (`ext_`) |
-| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and run on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, Caps Lock sync and dragging with a button held (branch `mac-handoff-parity-2`) were run on real hardware on 2026-09-30 against a Hyprland Linux peer, in both directions. **Mac host to Linux client:** crossing at several heights, return by pushing back, Caps Lock, typing, scroll, dragging with a button held and fast crossings all behaved as expected, with no warnings in either log. **Linux host to Mac client:** placement matched the height the pointer left the host to the pixel (three crossings checked in the log) and return by pushing back worked each time; the rest was checked by hand and reported working. Media keys (volume, brightness, play/pause) are not forwarded in either direction yet |
+| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and run on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, Caps Lock sync and dragging with a button held (branch `mac-handoff-parity-2`) were run on real hardware on 2026-09-30 against a Hyprland Linux peer, in both directions. **Mac host to Linux client:** crossing at several heights, return by pushing back, Caps Lock, typing, scroll, dragging with a button held and fast crossings all behaved as expected, with no warnings in either log. **Linux host to Mac client:** placement matched the height the pointer left the host to the pixel (three crossings checked in the log) and return by pushing back worked each time; the rest was checked by hand and reported working. Media keys are covered by the `media-keys` work below |
 | Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard (plain text) | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
 | Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
 | Multi-monitor edge handling | ✅ Fixed as part of the KDE host-support work (see git log `5def3fa`) |
@@ -41,11 +41,16 @@ something; if an item is done, move it into the table above.
   `InputCapture::release`, and a Windows host does not capture scroll.
   Mac and Linux have these; the geometry is shared in
   `aetherflow_platform::entry`.
-- **Media keys are not forwarded.** Volume, mute, play/pause, next/previous
-  and brightness keys reach the host but have no wire mapping, so the host
-  logs "key has no HID mapping" and drops them. Needs consumer-page usages
-  on the wire and native injection on each client (evdev, macOS system
-  events, Windows virtual keys).
+- **Media keys, first cut (branch `media-keys`).** Volume, mute, play/pause,
+  next/previous, stop, brightness and search travel as HID consumer-page
+  usages (`consumer.rs`). Verified on 2026-09-30, Mac host with a Logitech MX
+  Keys S for Mac to a Hyprland Linux client: volume up and down, mute and
+  brightness up and down arrive and act on the client and do not also act on
+  the Mac. Not yet exercised: play/pause, next, previous. Not built:
+  injecting them on a Mac client (needs system-defined events), Search and
+  Do Not Disturb from the Mac host, and a Windows run (Windows converts them
+  through the same table but has not been tried). Keyboards seen so far:
+  `docs/keyboards.md`.
 - **Test the reverse Linux direction** (Hyprland host, KDE client). Only
   KDE host to Hyprland client has been run live (2026-09-29). This is the
   path that exercises the two uinput-client items below.

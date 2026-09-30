@@ -51,6 +51,11 @@ pub(crate) use aetherflow_platform::entry;
 // ============================================================================
 
 #[cfg(target_os = "macos")]
+mod hid_survey;
+#[cfg(target_os = "macos")]
+pub use hid_survey::start_key_survey;
+
+#[cfg(target_os = "macos")]
 mod mac {
     use super::*;
     use core_graphics::event::{
@@ -1256,7 +1261,15 @@ mod capture {
     /// does not also type on this machine while captured.
     struct TapCb {
         cb: Box<dyn Fn(CGEventType, &CGEvent) -> bool>,
+        /// Media keys (volume, brightness, play/pause ...) arrive as
+        /// system-defined events, type 14, which `CGEventType` has no
+        /// variant for. Passing one to `cb` as that enum would be undefined
+        /// behaviour, so it gets its own handler and never reaches `cb`.
+        system: Box<dyn Fn(&CGEvent) -> bool>,
     }
+
+    /// `NX_SYSDEFINED`.
+    const NX_SYSDEFINED: u32 = 14;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -1267,7 +1280,7 @@ mod capture {
             events_of_interest: u64,
             callback: unsafe extern "C" fn(
                 proxy: *const std::ffi::c_void,
-                etype: CGEventType,
+                etype: u32,
                 event: *mut std::ffi::c_void,
                 user_info: *mut std::ffi::c_void,
             ) -> *mut std::ffi::c_void,
@@ -1279,7 +1292,7 @@ mod capture {
 
     unsafe extern "C" fn swallowing_tap_callback(
         _proxy: *const std::ffi::c_void,
-        etype: CGEventType,
+        etype_raw: u32,
         event_ref: *mut std::ffi::c_void,
         user_info: *mut std::ffi::c_void,
     ) -> *mut std::ffi::c_void {
@@ -1290,6 +1303,11 @@ mod capture {
         let event = std::mem::ManuallyDrop::new(unsafe {
             CGEvent::from_ptr(event_ref as *mut _)
         });
+        if etype_raw == NX_SYSDEFINED {
+            return if (user.system)(&event) { std::ptr::null_mut() } else { event_ref };
+        }
+        // Only the types in the tap's mask arrive, and all of them are variants.
+        let etype: CGEventType = unsafe { std::mem::transmute::<u32, CGEventType>(etype_raw) };
         if (user.cb)(etype, &event) {
             std::ptr::null_mut()
         } else {
@@ -1338,9 +1356,55 @@ mod capture {
         ];
         let event_mask: u64 = events
             .iter()
-            .fold(0u64, |mask, etype| mask | (1u64 << (*etype as u64)));
+            .fold(1u64 << NX_SYSDEFINED, |mask, etype| mask | (1u64 << (*etype as u64)));
+        // Media keys: forward while captured (and keep them from also acting
+        // on this Mac), pass through otherwise.
+        let state_for_sys = state.clone();
+        let tx_for_sys = tx.clone();
+        let system = Box::new(move |event: &CGEvent| -> bool {
+            use foreign_types_shared::ForeignType;
+            use objc2_app_kit::NSEvent;
+            // SAFETY: the same CGEvent, viewed through its Objective-C type.
+            let cg = unsafe { &*(event.as_ptr() as *const objc2_core_graphics::CGEvent) };
+            let Some(ns) = (unsafe { NSEvent::eventWithCGEvent(cg) }) else {
+                return false;
+            };
+            // NX_SUBTYPE_AUX_CONTROL_BUTTONS: volume, brightness, play/pause ...
+            if ns.subtype().0 as i64 != 8 {
+                return false;
+            }
+            let data1 = ns.data1() as i64;
+            let key_type = ((data1 & 0xFFFF_0000) >> 16) as u32;
+            let key_flags = (data1 & 0xFFFF) as u32;
+            let down = match (key_flags & 0xFF00) >> 8 {
+                0xA => true,
+                0xB => false,
+                _ => return false,
+            };
+            let captured = state_for_sys.lock().unwrap().entered;
+            let Some(wire) = aetherflow_platform::consumer::nx_to_wire(key_type) else {
+                if down {
+                    info!(key_type, captured, "media key with no mapping, passed through");
+                }
+                return false;
+            };
+            if !captured {
+                return false;
+            }
+            let repeat = (key_flags & 1) != 0;
+            if down && !repeat {
+                info!(key_type, wire = format!("{wire:#x}"), "media key forwarded");
+            }
+            let _ = tx_for_sys.send(CaptureEvent::Key {
+                hid_usage: wire,
+                state: if down { KeyState::Pressed } else { KeyState::Released },
+            });
+            true
+        });
+
         // true = swallow (return NULL). false = pass the original event through.
         let tap_cb = Box::new(TapCb {
+            system,
             cb: Box::new(move |etype, event| {
                 // Get current capture state.
                 let mut cap_state = state_for_cb.lock().unwrap();
