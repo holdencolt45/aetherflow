@@ -37,6 +37,25 @@ message Hello {
   // Empty means the host could not read it. The client then uses a saved
   // fallback, or "us". Older peers omit this field; that is the same as empty.
   string keyboard_layout = 7;
+  // The sender's displays, in its own logical coordinates, so the other side
+  // can draw them in the arrangement. Empty from older peers or when the
+  // sender could not read its layout.
+  repeated Display displays = 8;
+  // Only from the host: which side of the host's screens the client sits on
+  // ("right", "left", "top" or "bottom"). The host owns the arrangement; the
+  // client shows the opposite side. Empty from a client or an older peer.
+  string edge = 9;
+}
+
+// One display of the sender. Position and size are logical pixels (after
+// scaling), with the origin wherever the sender's desktop puts it.
+message Display {
+  string name = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  bool primary = 6;
 }
 
 message Ping { uint64 ts = 1; }

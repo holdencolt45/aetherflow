@@ -5,7 +5,9 @@
 //! Running `eframe` on a tokio worker stalls the runtime.
 
 pub mod config;
+pub mod displays;
 pub mod layout;
+pub mod service;
 
 use aetherflow_core::{
     fingerprint_of, AetherClient, AetherServer, CertManager, PairManager, SessionRole,
@@ -34,14 +36,64 @@ pub enum MachineRole {
     Client,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SessionPhase {
     Idle,
     Listening { addr: String },
     Connecting { peer: String },
     Relaying { peer: String },
+    /// Lost or could not reach the peer; trying again in `secs`.
+    Retrying { message: String, secs: u64 },
     Error { message: String },
 }
+
+/// A mistake in the settings or on this machine (bad address, unknown
+/// peer, missing permission). Retrying will not fix it, so the session
+/// stops with this message instead of looping.
+#[derive(Debug)]
+struct SetupError(anyhow::Error);
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+fn setup(e: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(SetupError(e.into()))
+}
+
+/// Start of the message for a missing macOS privacy permission. The
+/// service watches for it to restart itself (see `is_permission_message`).
+pub const PERMISSION_MESSAGE: &str = "Turn on AetherFlow in System Settings > Privacy & Security > ";
+
+/// Send panics through `tracing` so they reach the service log. Without
+/// this the message goes to stderr, which nothing keeps, and a panic during
+/// unwinding leaves only "panic in a destructor during cleanup".
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        tracing::error!(
+            "panic in thread '{}': {info}\n{}",
+            thread.name().unwrap_or("<unnamed>"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        previous(info);
+    }));
+}
+
+/// The session is waiting for a macOS privacy permission.
+pub fn is_permission_message(message: &str) -> bool {
+    message.starts_with(PERMISSION_MESSAGE)
+}
+
+/// Longest wait between reconnect attempts.
+const MAX_BACKOFF_SECS: u64 = 10;
+/// Give up on an unanswered connect after this long and try again.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -65,6 +117,8 @@ pub struct SessionConfig {
 pub struct SessionHandle {
     cancel: CancellationToken,
     phase: watch::Receiver<SessionPhase>,
+    peer_displays: watch::Receiver<Vec<displays::Display>>,
+    arrangement_edge: watch::Receiver<Option<String>>,
 }
 
 impl SessionHandle {
@@ -74,6 +128,41 @@ impl SessionHandle {
 
     pub fn phase(&self) -> SessionPhase {
         self.phase.borrow().clone()
+    }
+
+    /// The connected computer's displays; empty when not connected or when
+    /// it did not say (an older version).
+    pub fn peer_displays(&self) -> Vec<displays::Display> {
+        self.peer_displays.borrow().clone()
+    }
+
+    /// On a client: the side of this machine's screens the host says the
+    /// other computer sits on. None on a host, when not connected, or when
+    /// the host did not say (an older version).
+    pub fn arrangement_edge(&self) -> Option<String> {
+        self.arrangement_edge.borrow().clone()
+    }
+}
+
+/// How an edge goes over the wire.
+pub fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Right => "right",
+        Edge::Left => "left",
+        Edge::Top => "top",
+        Edge::Bottom => "bottom",
+    }
+}
+
+/// The side the client is on, seen from the host, turned around to the side
+/// the host is on, seen from the client. None for a name we do not know.
+pub fn opposite_edge(edge: &str) -> Option<&'static str> {
+    match edge {
+        "right" => Some("left"),
+        "left" => Some("right"),
+        "top" => Some("bottom"),
+        "bottom" => Some("top"),
+        _ => None,
     }
 }
 
@@ -102,6 +191,50 @@ pub fn save_peer(data_dir: &Path, name: &str, fingerprint: &str) -> Result<()> {
     PairManager::new(data_dir.to_path_buf()).save_peer(name, fp)
 }
 
+/// Forget a paired computer.
+pub fn remove_peer(data_dir: &Path, name: &str) -> Result<()> {
+    let file = data_dir.join(format!("peer_{name}.txt"));
+    std::fs::remove_file(&file).with_context(|| format!("could not remove {}", file.display()))
+}
+
+/// Paired computers saved on this machine, as (name, fingerprint), sorted.
+pub fn list_peers(data_dir: &Path) -> Vec<(String, String)> {
+    let mut peers: Vec<(String, String)> = std::fs::read_dir(data_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().to_string_lossy().to_string();
+            let name = file.strip_prefix("peer_")?.strip_suffix(".txt")?.to_string();
+            let fp = std::fs::read_to_string(entry.path()).ok()?.trim().to_string();
+            (!name.is_empty()).then_some((name, fp))
+        })
+        .collect();
+    peers.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    peers
+}
+
+/// Fingerprint saved for `name`. An exact match wins; otherwise a match
+/// that differs only in letter case (`Apple` finds `apple`).
+pub fn peer_fingerprint(data_dir: &Path, name: &str) -> Result<String> {
+    let name = name.trim();
+    if let Ok(fp) = PairManager::new(data_dir.to_path_buf()).get_peer_fingerprint(name) {
+        return Ok(fp.trim().to_string());
+    }
+    list_peers(data_dir)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, fp)| fp)
+        .with_context(|| {
+            let known: Vec<String> = list_peers(data_dir).into_iter().map(|(n, _)| n).collect();
+            if known.is_empty() {
+                format!("no computer named '{name}' is paired; pair one first")
+            } else {
+                format!("no computer named '{name}' is paired (paired: {})", known.join(", "))
+            }
+        })
+}
+
 /// Spawn a session on `rt`. Do not call this from inside that runtime's
 /// worker if the caller is also driving a GUI on the same thread.
 pub fn spawn_session(cfg: SessionConfig, rt: &tokio::runtime::Handle) -> SessionHandle {
@@ -115,30 +248,93 @@ pub fn spawn_session(cfg: SessionConfig, rt: &tokio::runtime::Handle) -> Session
         },
     };
     let (tx, rx) = watch::channel(initial);
+    let (displays_tx, displays_rx) = watch::channel(Vec::new());
+    let (edge_tx, edge_rx) = watch::channel(None);
     let cancel_task = cancel.clone();
     rt.spawn(async move {
-        let phase = tx.clone();
-        let outcome = run_configured(cfg, cancel_task, phase.clone()).await;
-        let next = match outcome {
-            Ok(()) => SessionPhase::Idle,
-            Err(e) => SessionPhase::Error {
-                message: e.to_string(),
-            },
-        };
-        let _ = phase.send(next);
+        let next = supervise(cfg, cancel_task, tx.clone(), displays_tx, edge_tx).await;
+        let _ = tx.send(next);
     });
-    SessionHandle { cancel, phase: rx }
+    SessionHandle { cancel, phase: rx, peer_displays: displays_rx, arrangement_edge: edge_rx }
+}
+
+/// Run the session until cancelled. A dropped or refused connection is
+/// retried with backoff; a [`SetupError`] ends it with the message.
+async fn supervise(
+    cfg: SessionConfig,
+    cancel: CancellationToken,
+    phase: watch::Sender<SessionPhase>,
+    peer_displays: watch::Sender<Vec<displays::Display>>,
+    arrangement_edge: watch::Sender<Option<String>>,
+) -> SessionPhase {
+    let mut backoff = 1;
+    loop {
+        let started = std::time::Instant::now();
+        let outcome = run_configured(
+            cfg.clone(),
+            cancel.clone(),
+            phase.clone(),
+            peer_displays.clone(),
+            arrangement_edge.clone(),
+        )
+        .await;
+        let _ = peer_displays.send(Vec::new());
+        let _ = arrangement_edge.send(None);
+        if cancel.is_cancelled() {
+            return SessionPhase::Idle;
+        }
+        let message = match outcome {
+            Ok(()) => "Disconnected".to_string(),
+            Err(e) if e.downcast_ref::<SetupError>().is_some() => {
+                return SessionPhase::Error {
+                    message: format!("{e:#}"),
+                }
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        // A session that ran a while was healthy; start the backoff over.
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            backoff = 1;
+        }
+        tracing::warn!("{message}; retrying in {backoff}s");
+        let _ = phase.send(SessionPhase::Retrying {
+            message,
+            secs: backoff,
+        });
+        tokio::select! {
+            _ = cancel.cancelled() => return SessionPhase::Idle,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF_SECS);
+    }
 }
 
 async fn run_configured(
     cfg: SessionConfig,
     cancel: CancellationToken,
     phase: watch::Sender<SessionPhase>,
+    peer_displays: watch::Sender<Vec<displays::Display>>,
+    arrangement_edge: watch::Sender<Option<String>>,
 ) -> Result<()> {
-    let dir = data_dir()?;
-    let cert_mgr = CertManager::new(dir);
-    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad)?;
-    let clip = build_clipboard(cfg.clipboard)?;
+    let dir = data_dir().map_err(setup)?;
+    // The host owns the arrangement; a client shows the opposite of its edge.
+    let we_are_host = cfg.role == MachineRole::Host;
+    let our_edge = if we_are_host { edge_name(cfg.edge) } else { "" };
+    // Read once per connection attempt; both sides tell the other in the Hello.
+    let local_displays = tokio::task::spawn_blocking(displays::detect).await.unwrap_or_default();
+    // A Mac host without permission would accept the peer and drop it at
+    // once. Wait here instead (retried) with a message saying what to turn on.
+    #[cfg(target_os = "macos")]
+    if cfg.role == MachineRole::Host {
+        let missing = aetherflow_platform_macos::missing_input_permissions();
+        if !missing.is_empty() {
+            anyhow::bail!("{PERMISSION_MESSAGE}{}", missing.join(" and "));
+        }
+    }
+    let cert_mgr = CertManager::new(dir.clone());
+    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad)
+        .map_err(setup)?;
+    let clip = build_clipboard(cfg.clipboard).map_err(setup)?;
     let (external, _sync_task) = match &cfg.sync_dir {
         Some(dir) => {
             let (bridge, task) = aetherflow_sync::spawn_file_sync(dir.clone());
@@ -152,11 +348,13 @@ async fn run_configured(
             let addr: SocketAddr = cfg
                 .listen_addr
                 .parse()
-                .with_context(|| format!("bad listen address {}", cfg.listen_addr))?;
+                .with_context(|| format!("bad listen address {}", cfg.listen_addr))
+                .map_err(setup)?;
             let _ = phase.send(SessionPhase::Listening {
                 addr: cfg.listen_addr.clone(),
             });
-            let acceptor = TlsAcceptor::from(Arc::new(cert_mgr.build_server_config()?));
+            let acceptor =
+                TlsAcceptor::from(Arc::new(cert_mgr.build_server_config().map_err(setup)?));
             let keyboard_layout = crate::layout::hello_layout(cfg.role == MachineRole::Host).await;
             let server = AetherServer::new(
                 addr,
@@ -167,33 +365,54 @@ async fn run_configured(
                 external,
                 keyboard_layout,
                 crate::layout::layout_for_client,
-            );
+            )
+            .with_displays(displays::to_wire(&local_displays))
+            .on_peer_displays(move |wire| {
+                let _ = peer_displays.send(displays::from_wire(&wire));
+            })
+            .with_edge(our_edge.to_string())
+            .on_peer_edge(move |edge| {
+                if !we_are_host {
+                    let _ = arrangement_edge.send(opposite_edge(&edge).map(String::from));
+                }
+            })
+            .on_peer({
+                let phase = phase.clone();
+                move |peer| {
+                    let _ = phase.send(SessionPhase::Relaying { peer });
+                }
+            });
             server.run_until(cancel).await
         }
         LinkMode::Connect => {
             if cfg.peer_name.trim().is_empty() {
-                anyhow::bail!("peer name is empty");
+                return Err(setup(anyhow::anyhow!("choose which paired computer to connect to")));
             }
             if cfg.connect_host.trim().is_empty() {
-                anyhow::bail!("connect host is empty");
+                return Err(setup(anyhow::anyhow!("enter the other computer's address")));
             }
             let _ = phase.send(SessionPhase::Connecting {
                 peer: cfg.peer_name.clone(),
             });
-            let pair_mgr = PairManager::new(data_dir()?);
-            let fingerprint_hex = pair_mgr.get_peer_fingerprint(&cfg.peer_name)?;
-            let fingerprint_bytes = hex::decode(fingerprint_hex.trim())?;
+            let fingerprint_hex = peer_fingerprint(&dir, &cfg.peer_name).map_err(setup)?;
+            let fingerprint_bytes = hex::decode(fingerprint_hex.trim()).map_err(setup)?;
             let fingerprint: [u8; 32] = fingerprint_bytes.try_into().map_err(|_| {
-                anyhow::anyhow!("stored fingerprint for '{}' is not 32 bytes", cfg.peer_name)
+                setup(anyhow::anyhow!(
+                    "stored fingerprint for '{}' is not 32 bytes",
+                    cfg.peer_name
+                ))
             })?;
-            let connector =
-                TlsConnector::from(Arc::new(cert_mgr.build_client_config(fingerprint)?));
+            let connector = TlsConnector::from(Arc::new(
+                cert_mgr.build_client_config(fingerprint).map_err(setup)?,
+            ));
             let client = AetherClient::new(connector);
-            let addr: SocketAddr = format!("{}:{}", cfg.connect_host, cfg.connect_port).parse()?;
-            let connect = client.connect(addr, "aetherflow.local");
+            let addr = resolve(cfg.connect_host.trim(), cfg.connect_port).await?;
+            let connect = tokio::time::timeout(CONNECT_TIMEOUT, client.connect(addr, "aetherflow.local"));
             let mut peer_conn = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
-                result = connect => result?,
+                result = connect => result
+                    .map_err(|_| anyhow::anyhow!("{addr} did not answer"))?
+                    .with_context(|| format!("could not reach {} at {addr}", cfg.peer_name))?,
             };
             use futures::{SinkExt, StreamExt};
             let hello = tokio::select! {
@@ -202,7 +421,7 @@ async fn run_configured(
             };
             let mut reported_layout = String::new();
             if let Some(msg) = hello {
-                let envelope = msg?;
+                let envelope = msg.map_err(|e| explain_refusal(e, &cfg.peer_name))?;
                 if let Some(Msg::Hello(hello)) = envelope.msg {
                     tracing::info!(
                         "Peer identified as '{}' (protocol v{}, platform '{}')",
@@ -211,6 +430,10 @@ async fn run_configured(
                         hello.platform
                     );
                     session_role.note_peer_platform(&hello.platform);
+                    let _ = peer_displays.send(displays::from_wire(&hello.displays));
+                    if !we_are_host {
+                        let _ = arrangement_edge.send(opposite_edge(&hello.edge).map(String::from));
+                    }
                     reported_layout = hello.keyboard_layout;
                 }
             }
@@ -228,17 +451,45 @@ async fn run_configured(
                         stream_id: 0,
                         platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
+                        displays: displays::to_wire(&local_displays),
+                        edge: our_edge.to_string(),
                     })),
                 })
                 .await?;
             let _ = phase.send(SessionPhase::Relaying {
                 peer: cfg.peer_name.clone(),
             });
+            tracing::info!("Connected to {} at {addr}", cfg.peer_name);
             peer_conn
                 .run_session(session_role, clip, external, cancel)
                 .await
         }
     }
+}
+
+/// The host refuses a computer it has not paired with (TLS access_denied).
+/// Say that, and how to fix it, instead of a TLS alert name.
+fn explain_refusal(e: anyhow::Error, peer: &str) -> anyhow::Error {
+    if format!("{e:#}").contains("AccessDenied") {
+        anyhow::anyhow!(
+            "{peer} does not recognise this computer. On {peer}, pair it using this \
+             computer's Security Key"
+        )
+    } else {
+        e
+    }
+}
+
+/// `host` may be an IP address or a name (`studio.local`).
+async fn resolve(host: &str, port: u16) -> Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("could not find {host} on the network"))?
+        .next()
+        .with_context(|| format!("could not find {host} on the network"))
 }
 
 #[cfg(target_os = "linux")]
@@ -258,18 +509,22 @@ pub fn build_session_role(
             // capture + pointer lock needs; KWin (KDE Plasma) does not, so
             // fall back to the freedesktop InputCapture portal instead
             // (see aetherflow-platform-portal).
-            let can_use_wayland_capture = WaylandInjector::connect()
-                .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
-                .unwrap_or(false);
+            // Hyprland 0.55+ grants a pointer lock to a layer surface but
+            // never enforces it (only windows are locked), so the edge
+            // strip loses the pointer half a second after each crossing.
+            // Its portal does InputCapture, so use that there.
+            let force_portal = std::env::var_os("AETHERFLOW_FORCE_PORTAL").is_some()
+                || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+            let can_use_wayland_capture = !force_portal
+                && WaylandInjector::connect()
+                    .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
+                    .unwrap_or(false);
             if can_use_wayland_capture {
                 Ok(SessionRole::Host {
                     capture: Arc::new(WaylandCapture::with_edge(edge)),
                 })
             } else {
-                tracing::warn!(
-                    "compositor lacks layer-shell/pointer-constraints protocols; \
-                     capturing via the freedesktop InputCapture portal"
-                );
+                tracing::info!("capturing via the freedesktop InputCapture portal");
                 Ok(SessionRole::Host {
                     capture: Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge)),
                 })
@@ -281,7 +536,8 @@ pub fn build_session_role(
             // Hyprland has both protocols. Keep that path, including Mac
             // pointer-acceleration flattening and the number-pad lock.
             // uinput is only for a compositor that has neither -- it does
-            // not lock NumLock and does not warp.
+            // not lock NumLock. It still reads the monitor layout through
+            // this connection to place the pointer.
             let force_uinput = std::env::var("AETHERFLOW_FORCE_UINPUT").is_ok();
             if !force_uinput && injector.protocols.virtual_pointer && injector.protocols.virtual_keyboard {
                 injector.set_flatten_mac_accel(flatten_mac_accel);
@@ -294,7 +550,8 @@ pub fn build_session_role(
                     "compositor lacks virtual pointer/keyboard protocols; injecting via /dev/uinput"
                 );
                 let uinput = aetherflow_platform_uinput::UinputInjector::new()
-                    .context("no compositor input protocols, and /dev/uinput is unavailable")?;
+                    .context("no compositor input protocols, and /dev/uinput is unavailable")?
+                    .with_monitors(Box::new(move || injector.monitor_rects()));
                 Ok(SessionRole::Client {
                     injector: Arc::new(uinput),
                 })
@@ -384,4 +641,50 @@ fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::
         return Ok(None);
     }
     anyhow::bail!("no platform clipboard driver wired up for this OS yet")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_client_shows_the_opposite_of_the_hosts_edge() {
+        assert_eq!(opposite_edge("right"), Some("left"));
+        assert_eq!(opposite_edge("left"), Some("right"));
+        assert_eq!(opposite_edge("top"), Some("bottom"));
+        assert_eq!(opposite_edge("bottom"), Some("top"));
+        // An older host sends none; the client keeps its saved setting.
+        assert_eq!(opposite_edge(""), None);
+        assert_eq!(opposite_edge("diagonal"), None);
+    }
+
+    #[test]
+    fn edges_go_over_the_wire_by_name() {
+        for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+            assert!(opposite_edge(edge_name(edge)).is_some());
+        }
+    }
+
+    use super::*;
+
+    const FP: &str = "993034813ace18d91ce8883bbcf499295bb3a36468df92977834b291f7522c73";
+
+    #[test]
+    fn peer_lookup_ignores_case_and_lists_what_is_paired() {
+        let dir = std::env::temp_dir().join(format!("aetherflow-peers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_peer(&dir, "mac", FP).unwrap();
+        assert_eq!(peer_fingerprint(&dir, "mac").unwrap(), FP);
+        assert_eq!(peer_fingerprint(&dir, "MAC").unwrap(), FP);
+        let err = peer_fingerprint(&dir, "Apple").unwrap_err().to_string();
+        assert!(err.contains("paired: mac"), "{err}");
+        assert_eq!(list_peers(&dir), vec![("mac".to_string(), FP.to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_errors_are_recognised_through_context() {
+        let e = setup(anyhow::anyhow!("bad address")).context("starting");
+        assert!(e.downcast_ref::<SetupError>().is_some());
+        assert!(anyhow::anyhow!("refused").downcast_ref::<SetupError>().is_none());
+    }
 }

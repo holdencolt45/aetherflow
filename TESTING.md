@@ -1,6 +1,6 @@
 # AetherFlow — Testing Guide
 
-**State of the project as of 2026-09-27: M1 + M2 complete on Wayland, plus
+**State of the project as of 2026-09-29 (see Open work below): M1 + M2 complete on Wayland, plus
 a real macOS driver, a real Windows driver, and a KDE/uinput fallback for
 compositors that don't expose wlroots' virtual-pointer/virtual-keyboard
 protocols (KWin).** Cross-machine mouse/keyboard sharing is expected to
@@ -19,22 +19,60 @@ path. Read "What actually works" below before testing.
 | Wayland: connect + enumerate compositor globals | ✅ Works, tested on KDE/KWin and Hyprland |
 | Wayland: virtual-pointer/virtual-keyboard injection | ✅ Works on compositors that expose `zwlr_virtual_pointer_manager_v1` + `zwp_virtual_keyboard_manager_v1` (Hyprland; **not** KWin) |
 | KDE/KWin: input injection via `/dev/uinput` | ✅ Works — automatic fallback when the compositor lacks the wlroots virtual-input protocols; see `aetherflow-platform-uinput` |
-| Wayland: edge capture (layer-shell surface + pointer-constraints lock + relative-pointer motion) | ✅ Works, live-verified end-to-end on Hyprland (see `aetherflow-platform-wayland`'s module doc for the verification details) |
+| KDE/KWin client: pointer placed on the entry edge, push back returns control, Caps Lock follows the host | ✅ Works — absolute uinput pointer, position tracked against the monitor layout; live-verified Hyprland → KDE |
+| Wayland: edge capture (layer-shell surface + pointer-constraints lock + relative-pointer motion) | ✅ Works on KDE/KWin (live-verified as host). ❌ Not used on Hyprland 0.55+, which reports the lock but never enforces it for a layer surface |
+| Host capture via the InputCapture portal | ✅ Used automatically on Hyprland (or with `AETHERFLOW_FORCE_PORTAL=1`); live-verified Hyprland → KDE |
+| Live two-machine test: KDE Plasma host, Hyprland client | ✅ Verified 2026-09-29 on `linux-handoff` (`afc5c00`), both machines running the GUI service: edge crossing on both monitors and both edges, return, typing, scroll, Num Lock and Caps Lock sync, file and text clipboard in both directions, trackpad use mid-session, and the client reconnecting by itself after a host restart. The uinput client's stale-position gap is not exercised by this pairing (Hyprland uses the real pointer) |
 | Wayland: clipboard (`ext_data_control_manager_v1`, or `zwlr_data_control_manager_v1` on compositors that only implement the older wlr protocol) | ✅ Works both directions, verified against the system clipboard on both Hyprland (`zwlr_`) and KDE/KWin (`ext_`) |
-| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md) |
-| Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
+| macOS: CoreGraphics injection/capture, `pbcopy`/`pbpaste` clipboard | ✅ Implemented and build/link/run-verified on real Apple Silicon hardware; requires the user to grant Accessibility + Input Monitoring permission to the built app (see README.md). Entry placement, return, and Caps Lock sync are on branch `mac-handoff-parity`, compile-checked only |
+| Windows: `SendInput` injection, `WH_MOUSE_LL` hook capture, Win32 clipboard (plain text) | ✅ Implemented, verified to compile/link/run on a real Windows 11 VM with the MSVC target (`x86_64-pc-windows-msvc` — the GNU/MinGW target crashes before `main()`, see the crate's module doc) |
 | Shared folder sync | ⚠️ Partial — `--sync-dir` is wired into the CLI; underlying sync is newer than the rest of this list and less exercised in real cross-machine testing |
 | Multi-monitor edge handling | ✅ Fixed as part of the KDE host-support work (see git log `5def3fa`) |
 | GUI (`aetherflow-gui`) | ✅ Card layout, status pill, KDE theme support |
 
-**Known gaps / not yet done:**
-- Windows and macOS input paths are real but far less battle-tested than
-  the Linux/Wayland + uinput path — treat cross-platform (Mac↔Linux,
-  Windows↔Linux) sessions as "should work, needs more real-world runs,"
-  not "proven."
-- No automated end-to-end (two-process, simulated network) integration
-  test exists yet — all verification of the input-injection/capture path
-  has been manual, against real compositors/OSes.
+## Open work
+
+This is the list of what is *not* solved. Check it before starting
+something; if an item is done, move it into the table above.
+
+- **Windows handoff hooks.** No `enter_at` (pointer not placed on
+  arrival), no return events (pushing back cannot hand control back, so
+  control can get stuck on Windows), no Caps Lock sync, no
+  `InputCapture::release`, and a Windows host does not capture scroll.
+  Mac and Linux have these; the geometry is shared in
+  `aetherflow_platform::entry`.
+- **Mac on real hardware.** The `mac-handoff-parity` branch has never run
+  on a Mac.
+- **uinput client ignores two settings:** "Number pad" and "Flatten Mac
+  pointer acceleration" only apply to the Hyprland injector.
+- **uinput client position goes stale** if this machine's own mouse moves
+  mid-session, until the next crossing.
+- **GNOME** is refused by the installer: untested, though its pieces
+  (portal host, uinput client) exist. **COSMIC** needs its own driver.
+- **Hyprland regression** is not reported upstream
+  (`CInputManager::isConstrained` ignores non-window surfaces since 0.55).
+- **Shared folder sync** is lightly exercised across real machines.
+- **No distro packages.** The Arch, systemd and Homebrew templates were
+  unfinished and are removed; the Rust installer (`aetherflow-install`) and
+  `packaging/macos/install-app.sh` are the supported install paths.
+- **Windows tray icon is only tested in a VM.** The window hides to a
+  notification-area icon on close (Open and Quit in its menu; Ctrl+Q also
+  quits; starting the app again shows the hidden window). Checked on a
+  Windows 11 VM by closing, relaunching and quitting; the icon's own menu was
+  not clicked and no real Windows PC has run it. Set `AETHERFLOW_NO_TRAY=1`
+  to make the window close normally. That VM has no OpenGL 2, so the window
+  only starts with a software OpenGL next to the exe (Mesa, `GALLIUM_DRIVER=softpipe`).
+- **Arrangement is drawn but not yet per display (issue #3).** Both sides
+  send their displays in `Hello` and the view draws the peer's real displays
+  at one scale. The host owns the arrangement: it sends its edge in `Hello`
+  and a client shows the opposite side and cannot drag it (the client's own
+  `edge` setting is not used to run a session). Still to do: place each
+  display on its own, and make edge crossing pick the local and remote
+  display from that arrangement (it still uses one edge and a position along
+  it). Windows now sends its displays too (read from the same monitor
+  layout its capture uses); not yet tried against a live host.
+- **No automated end-to-end test** (two processes, simulated network);
+  input capture/injection has only been verified by hand.
 
 ---
 
@@ -118,6 +156,8 @@ cargo run -p aetherflow -- connect --host <PEER_IP> --port 24800 --peer machine-
 
 ### If it fails
 
+- **Using the GUI service instead of the CLI:** the GUI's default listen port is **24801**, not 24800, and its role and edge come from `~/.local/share/aetherflow/gui.toml` (check `role` is `Host` on the machine with the keyboard). If a connect hangs and never completes (stuck in `SYN-SENT`, as opposed to "refused"), a firewall such as `ufw` is dropping the port.
+
 - **Connection refused / timeout**: check the firewall on machine A allows
   the port (`sudo ufw allow 24800/tcp` or equivalent), and that both
   machines are on the same network/VLAN.
@@ -161,11 +201,12 @@ and `monitor_smoke` (multi-monitor layout detection). See
 cargo test --workspace
 ```
 
-Expected: all tests pass. Current counts by crate: `aetherflow` (2),
-`aetherflow-core` (3), `aetherflow-platform` (3), `aetherflow-sync` (3),
-`aetherflow-platform-wayland` (5) — the platform-specific macOS/Windows/
-uinput crates have no unit tests yet (their real behavior can only be
-verified on real hardware/compositors, per §4/§5).
+Expected: all tests pass, on Linux too (the macOS/Windows crates build
+there as stubs). Counts as of 2026-09-27: `aetherflow-platform` (17),
+`aetherflow-install` (9), `aetherflow-platform-wayland` (5), `aetherflow-core` (4),
+`aetherflow-sync` (4), `aetherflow-platform-portal` (4), `aetherflow` (2),
+`aetherflow-gui` (2). The uinput, macOS and Windows crates have no unit
+tests of their own; their pure logic lives in `aetherflow-platform`.
 
 ---
 

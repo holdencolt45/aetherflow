@@ -48,6 +48,18 @@ pub enum Edge {
     Bottom,
 }
 
+/// One display, in logical pixels of the process reading it. Each platform
+/// reports its own; the app turns them into the list sent in `Hello`.
+#[derive(Debug, Clone)]
+pub struct DisplayInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
 /// Emitted by an `InputCapture` implementation when the cursor crosses a
 /// screen edge (Leave = about to hand control to a peer) or comes back
 /// (Enter = control returned, with the position it re-entered at). While
@@ -161,6 +173,7 @@ pub trait Clipboard: Send + Sync {
     async fn write(&self, mime: &str, data: &[u8]) -> Result<()>;
 }
 
+pub mod entry;
 pub mod keyboard_layout;
 pub mod keycodes;
 pub mod stub;

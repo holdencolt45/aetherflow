@@ -162,7 +162,7 @@ pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
         },
         Detected::One(Desktop::Gnome) => Decision::Refuse {
             detected,
-            reason: "GNOME needs the Remote Desktop and Input Capture portals. That driver is not written. The Hyprland driver was not installed.".into(),
+            reason: "GNOME has not been tested. Its pieces exist -- the InputCapture portal host and the /dev/uinput client -- but have never run on GNOME. The Hyprland driver was not installed.".into(),
         },
         Detected::One(Desktop::Cosmic) => Decision::Refuse {
             detected,
@@ -200,7 +200,63 @@ pub struct InstallLayout {
     pub bin_dir: PathBuf,
     pub applications_dir: PathBuf,
     pub record_path: PathBuf,
+    /// The panel's `gui.toml`. The installer only sets `screen_name` in it.
+    pub gui_config_path: PathBuf,
+    /// `.../icons/hicolor`, where the app icon goes.
+    pub icons_dir: PathBuf,
 }
+
+/// Name the kernel reports for this machine, cut at the first dot.
+pub fn hostname() -> Result<String> {
+    for file in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = fs::read_to_string(file) {
+            if let Some(name) = short_hostname(&raw) {
+                return Ok(name);
+            }
+        }
+    }
+    bail!("could not read this machine's hostname")
+}
+
+fn short_hostname(raw: &str) -> Option<String> {
+    let name = raw.trim().split('.').next().unwrap_or("").trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenName {
+    Set(String),
+    /// The user already chose a name. Peers are paired by it, so keep it.
+    Kept(String),
+}
+
+/// Put `name` in `gui.toml` as `screen_name`, unless the file already has
+/// a name the user chose. Other settings in the file are left as they are.
+pub fn set_screen_name(path: &Path, name: &str) -> Result<ScreenName> {
+    let mut table = if path.exists() {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        text.parse::<toml::Table>()
+            .with_context(|| format!("{} exists but did not parse", path.display()))?
+    } else {
+        toml::Table::new()
+    };
+    if let Some(existing) = table.get("screen_name").and_then(|v| v.as_str()) {
+        if !existing.is_empty() && existing != DEFAULT_SCREEN_NAME {
+            return Ok(ScreenName::Kept(existing.to_string()));
+        }
+    }
+    table.insert("screen_name".into(), toml::Value::String(name.into()));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, table.to_string())
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(ScreenName::Set(name.to_string()))
+}
+
+/// The panel's placeholder name. Not a choice the user made.
+const DEFAULT_SCREEN_NAME: &str = "this-machine";
 
 /// Copy the Hyprland build into `layout`. Does not start a process and
 /// does not open a port. The caller must already have decided Hyprland.
@@ -252,6 +308,7 @@ fn install_release(
         layout.applications_dir.join("aetherflow-gui.desktop"),
         DESKTOP_FILE,
     )?;
+    install_icons(&layout.icons_dir)?;
     let record = format!(
         "desktop = \"{}\"\ndriver = \"{driver}\"\nrole = \"{}\"\n",
         desktop_name(desktop),
@@ -261,19 +318,116 @@ fn install_release(
     Ok(())
 }
 
+/// Copy beside the target, then rename over it. Renaming replaces a
+/// binary that is running (the background service); writing into it
+/// fails with "text file busy".
 fn copy_exe(from: &Path, to: &Path) -> Result<()> {
-    fs::copy(from, to).with_context(|| format!("copy {} to {}", from.display(), to.display()))?;
+    let tmp = to.with_extension("new");
+    fs::copy(from, &tmp).with_context(|| format!("copy {} to {}", from.display(), tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(to)?.permissions();
+        let mut perms = fs::metadata(&tmp)?.permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(to, perms)?;
+        fs::set_permissions(&tmp, perms)?;
     }
+    fs::rename(&tmp, to).with_context(|| format!("replace {}", to.display()))?;
     Ok(())
 }
 
 const DESKTOP_FILE: &str = include_str!("../../packaging/linux/aetherflow-gui.desktop");
+
+/// The app icon in every hicolor size, as (path under hicolor/, bytes).
+const ICONS: &[(&str, &[u8])] = &[
+    ("128x128/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/128x128/apps/aetherflow-mono.png")),
+    ("128x128/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/128x128/apps/aetherflow.png")),
+    ("16x16/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/16x16/apps/aetherflow-mono.png")),
+    ("16x16/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/16x16/apps/aetherflow.png")),
+    ("22x22/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/22x22/apps/aetherflow-mono.png")),
+    ("22x22/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/22x22/apps/aetherflow.png")),
+    ("24x24/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/24x24/apps/aetherflow-mono.png")),
+    ("24x24/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/24x24/apps/aetherflow.png")),
+    ("256x256/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/256x256/apps/aetherflow-mono.png")),
+    ("256x256/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/256x256/apps/aetherflow.png")),
+    ("32x32/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/32x32/apps/aetherflow-mono.png")),
+    ("32x32/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/32x32/apps/aetherflow.png")),
+    ("48x48/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/48x48/apps/aetherflow-mono.png")),
+    ("48x48/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/48x48/apps/aetherflow.png")),
+    ("512x512/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/512x512/apps/aetherflow-mono.png")),
+    ("512x512/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/512x512/apps/aetherflow.png")),
+    ("64x64/apps/aetherflow-mono.png", include_bytes!("../../packaging/icons/hicolor/64x64/apps/aetherflow-mono.png")),
+    ("64x64/apps/aetherflow.png", include_bytes!("../../packaging/icons/hicolor/64x64/apps/aetherflow.png")),
+    ("scalable/apps/aetherflow.svg", include_bytes!("../../packaging/icons/hicolor/scalable/apps/aetherflow.svg")),
+    ("symbolic/apps/aetherflow-symbolic.svg", include_bytes!("../../packaging/icons/hicolor/symbolic/apps/aetherflow-symbolic.svg")),
+];
+
+fn install_icons(icons_dir: &Path) -> Result<()> {
+    for (rel, bytes) in ICONS {
+        let dest = icons_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, bytes).with_context(|| format!("write {}", dest.display()))?;
+    }
+    // Menus cache icon lookups; refresh if the tool is there.
+    let _ = std::process::Command::new("gtk-update-icon-cache")
+        .args(["-f", "-t", "-q"])
+        .arg(icons_dir)
+        .status();
+    Ok(())
+}
+
+/// Port the app listens on by default (`aetherflow/src/config.rs`).
+pub const DEFAULT_PORT: u16 = 24801;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Firewall {
+    Ufw,
+    Firewalld,
+}
+
+/// Firewalls that systemd reports as active. Needs no privileges. A
+/// missing `systemctl` or unit counts as inactive.
+pub fn active_firewalls() -> Vec<Firewall> {
+    let active = |unit: &str| {
+        std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let mut found = Vec::new();
+    if active("ufw") {
+        found.push(Firewall::Ufw);
+    }
+    if active("firewalld") {
+        found.push(Firewall::Firewalld);
+    }
+    found
+}
+
+/// What to tell a host about its firewall. A client dials out and needs
+/// nothing. The installer only prints this: opening a port needs root and
+/// this installer never opens one.
+pub fn firewall_hint(role: RoleChoice, active: &[Firewall], port: u16) -> Option<String> {
+    if role != RoleChoice::Host || active.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "A firewall is active. A host listens on port {port}, and a firewall that drops it makes the other computer hang while connecting. Run this yourself, replacing <client-ip> with the other computer's address:"
+    )];
+    for firewall in active {
+        lines.push(match firewall {
+            Firewall::Ufw => format!(
+                "  sudo ufw allow from <client-ip> to any port {port} proto tcp"
+            ),
+            Firewall::Firewalld => format!(
+                "  sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=<client-ip> port port={port} protocol=tcp accept' && sudo firewall-cmd --reload"
+            ),
+        });
+    }
+    Some(lines.join("\n"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -383,13 +537,20 @@ mod tests {
             bin_dir: root.join("bin"),
             applications_dir: root.join("applications"),
             record_path: root.join("config").join("install.toml"),
+            gui_config_path: root.join("data").join("gui.toml"),
+            icons_dir: root.join("icons"),
         };
         install_hyprland(&from, &layout, RoleChoice::Host).unwrap();
+        // Installing again over the same files (a running copy) works.
+        install_hyprland(&from, &layout, RoleChoice::Host).unwrap();
+        assert!(!layout.bin_dir.join("aetherflow.new").exists());
         let record = fs::read_to_string(&layout.record_path).unwrap();
         assert!(record.contains("driver = \"hyprland\""));
         assert!(record.contains("role = \"host\""));
         assert!(layout.bin_dir.join("aetherflow").is_file());
         assert!(layout.applications_dir.join("aetherflow-gui.desktop").is_file());
+        assert!(layout.icons_dir.join("scalable/apps/aetherflow.svg").is_file());
+        assert!(layout.icons_dir.join("48x48/apps/aetherflow.png").is_file());
         assert!(!root.join("24801").exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -430,6 +591,8 @@ mod tests {
             bin_dir: root.join("bin"),
             applications_dir: root.join("applications"),
             record_path: root.join("config").join("install.toml"),
+            gui_config_path: root.join("data").join("gui.toml"),
+            icons_dir: root.join("icons"),
         };
         install_kde(&from, &layout, RoleChoice::Client).unwrap();
         let record = fs::read_to_string(&layout.record_path).unwrap();
@@ -443,5 +606,64 @@ mod tests {
         let record = fs::read_to_string(&layout.record_path).unwrap();
         assert!(record.contains("role = \"host\""));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hostname_is_cut_at_the_first_dot() {
+        assert_eq!(short_hostname("desk.lan\n").as_deref(), Some("desk"));
+        assert_eq!(short_hostname("desk\n").as_deref(), Some("desk"));
+        assert_eq!(short_hostname("  \n"), None);
+    }
+
+    #[test]
+    fn screen_name_is_set_when_missing_or_default_and_kept_when_chosen() {
+        let root = std::env::temp_dir().join(format!(
+            "aetherflow-install-name-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("gui.toml");
+
+        assert_eq!(
+            set_screen_name(&path, "desk").unwrap(),
+            ScreenName::Set("desk".into())
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("screen_name = \"desk\""));
+
+        fs::write(&path, "screen_name = \"this-machine\"\nedge = \"left\"\n").unwrap();
+        assert_eq!(
+            set_screen_name(&path, "desk").unwrap(),
+            ScreenName::Set("desk".into())
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("screen_name = \"desk\""));
+        assert!(text.contains("edge = \"left\""));
+
+        fs::write(&path, "screen_name = \"Linux\"\n").unwrap();
+        assert_eq!(
+            set_screen_name(&path, "desk").unwrap(),
+            ScreenName::Kept("Linux".into())
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("\"Linux\""));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_with_ufw_is_told_the_command() {
+        let hint = firewall_hint(RoleChoice::Host, &[Firewall::Ufw], 24801).unwrap();
+        assert!(hint.contains("sudo ufw allow from <client-ip> to any port 24801 proto tcp"));
+    }
+
+    #[test]
+    fn host_with_firewalld_is_told_the_command() {
+        let hint = firewall_hint(RoleChoice::Host, &[Firewall::Firewalld], 24801).unwrap();
+        assert!(hint.contains("firewall-cmd"));
+        assert!(hint.contains("port=24801"));
+    }
+
+    #[test]
+    fn client_or_no_firewall_gets_no_hint() {
+        assert!(firewall_hint(RoleChoice::Client, &[Firewall::Ufw], 24801).is_none());
+        assert!(firewall_hint(RoleChoice::Host, &[], 24801).is_none());
     }
 }

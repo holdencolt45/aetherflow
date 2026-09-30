@@ -124,17 +124,26 @@ fn fraction_along(edge: Edge, x: f32, y: f32, zone: Zone) -> i32 {
     (((coord - origin) / span as f32) * 10_000.0).round().clamp(0.0, 10_000.0) as i32
 }
 
+/// How far inside the barrier the cursor comes back. On the barrier
+/// itself, the next motion event crossed it again: live on Hyprland, 77 of
+/// 82 returns bounced straight back to the peer within 0.1s.
+const RELEASE_INSET: f64 = 10.0;
+
 /// The position `release()` should ask the compositor to restore the
 /// cursor to, given `along_bp` (0..=10000) reported by the peer.
 fn cursor_position_for(edge: Edge, along_bp: i32, zone: Zone) -> (f64, f64) {
     let bp = along_bp.clamp(0, 10_000) as f64 / 10_000.0;
     let Zone { x, y, w, h } = zone;
     let (x, y, w, h) = (x as f64, y as f64, w as f64, h as f64);
+    let inset_x = RELEASE_INSET.min((w - 1.0).max(0.0));
+    let inset_y = RELEASE_INSET.min((h - 1.0).max(0.0));
+    let along_x = x + bp * (w - 1.0).max(0.0);
+    let along_y = y + bp * (h - 1.0).max(0.0);
     match edge {
-        Edge::Right => (x + w - 1.0, y + bp * h),
-        Edge::Left => (x, y + bp * h),
-        Edge::Top => (x + bp * w, y),
-        Edge::Bottom => (x + bp * w, y + h - 1.0),
+        Edge::Right => (x + w - 1.0 - inset_x, along_y),
+        Edge::Left => (x + inset_x, along_y),
+        Edge::Top => (along_x, y + inset_y),
+        Edge::Bottom => (along_x, y + h - 1.0 - inset_y),
     }
 }
 
@@ -515,6 +524,20 @@ mod tests {
         let crossed = crossed_zone(Edge::Right, &zones, 3839.0, 1620.0);
         assert_eq!(crossed, lower);
         assert_eq!(fraction_along(Edge::Right, 3839.0, 1620.0, crossed), 5000);
-        assert_eq!(cursor_position_for(Edge::Right, 5000, crossed), (3839.0, 1620.0));
+        assert_eq!(cursor_position_for(Edge::Right, 5000, crossed), (3829.0, 1619.5));
+    }
+
+    #[test]
+    fn release_lands_off_the_barrier() {
+        let zone = Zone { x: 0, y: 0, w: 1920, h: 1080 };
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let (bx0, by0, bx1, by1) = barrier_position(edge, zone);
+            let (x, y) = cursor_position_for(edge, 5000, zone);
+            let off = match edge {
+                Edge::Left | Edge::Right => (x - bx0 as f64).abs().min((x - bx1 as f64).abs()),
+                Edge::Top | Edge::Bottom => (y - by0 as f64).abs().min((y - by1 as f64).abs()),
+            };
+            assert!(off >= RELEASE_INSET, "{edge:?}: ({x}, {y}) is {off}px from the barrier");
+        }
     }
 }

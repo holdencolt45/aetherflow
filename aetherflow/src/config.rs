@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use aetherflow_platform::Edge;
 use std::path::Path;
 
+/// Fields missing from the file take their defaults, so the installer can
+/// write a file that holds only `screen_name`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GuiConfig {
     pub screen_name: String,
     pub mode: LinkMode,
@@ -27,16 +30,36 @@ pub struct GuiConfig {
     /// XKB layout used only when the host does not report one. Empty means us.
     #[serde(default)]
     pub keyboard_layout: String,
+    /// The window has asked whether to run as a background service.
+    #[serde(default)]
+    pub service_prompted: bool,
+    /// The background service is restarted by launchd/systemd if it exits
+    /// with an error.
+    #[serde(default = "default_true")]
+    pub restart_on_failure: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
+/// This machine's hostname, cut at the first dot (`Studio.local` is
+/// `Studio`). `this-machine` when the OS gives no name.
+pub fn default_screen_name() -> String {
+    let raw = gethostname::gethostname();
+    let name = raw.to_string_lossy();
+    let name = name.trim().split('.').next().unwrap_or("").trim();
+    if name.is_empty() {
+        "this-machine".into()
+    } else {
+        name.into()
+    }
+}
+
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
-            screen_name: "this-machine".into(),
+            screen_name: default_screen_name(),
             mode: LinkMode::Listen,
             listen_addr: "0.0.0.0:24801".into(),
             connect_host: String::new(),
@@ -48,6 +71,8 @@ impl Default for GuiConfig {
             flatten_mac_accel: true,
             numpad: true,
             keyboard_layout: String::new(),
+            service_prompted: false,
+            restart_on_failure: true,
         }
     }
 }
@@ -65,6 +90,26 @@ impl GuiConfig {
             "bottom" => Ok(Edge::Bottom),
             other => anyhow::bail!("edge must be right, left, top, or bottom (got {other})"),
         }
+    }
+}
+
+impl GuiConfig {
+    /// What a session run from these settings needs.
+    pub fn session_config(&self) -> Result<crate::SessionConfig> {
+        Ok(crate::SessionConfig {
+            screen_name: self.screen_name.clone(),
+            mode: self.mode,
+            listen_addr: self.listen_addr.clone(),
+            connect_host: self.connect_host.clone(),
+            connect_port: self.connect_port,
+            peer_name: self.peer_name.clone(),
+            role: self.role,
+            edge: self.edge()?,
+            clipboard: self.clipboard,
+            flatten_mac_accel: self.flatten_mac_accel,
+            sync_dir: None,
+            numpad: self.numpad,
+        })
     }
 }
 
@@ -114,6 +159,20 @@ clipboard = true
         std::fs::write(path(&dir), old).unwrap();
         assert!(load(&dir).unwrap().flatten_mac_accel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_with_only_screen_name_loads() {
+        let cfg: GuiConfig = toml::from_str("screen_name = \"desk\"\n").unwrap();
+        assert_eq!(cfg.screen_name, "desk");
+        assert_eq!(cfg.edge, GuiConfig::default().edge);
+    }
+
+    #[test]
+    fn default_screen_name_is_a_short_hostname() {
+        let name = default_screen_name();
+        assert!(!name.is_empty());
+        assert!(!name.contains('.'));
     }
 
     #[test]

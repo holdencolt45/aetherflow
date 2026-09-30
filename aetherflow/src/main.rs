@@ -71,7 +71,8 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "0.0.0.0:24800")]
         addr: String,
-        #[arg(long, default_value = "this-machine")]
+        /// Screen name peers see. Defaults to this machine's hostname.
+        #[arg(long, default_value_t = aetherflow::config::default_screen_name())]
         name: String,
         /// Whether this machine is the input source (Host) or sink (Client)
         /// for this session.
@@ -222,6 +223,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+    aetherflow::install_panic_hook();
 
     let cli = Cli::parse();
     let cert_mgr = CertManager::new(data_dir()?);
@@ -319,6 +321,8 @@ async fn main() -> Result<()> {
                         stream_id: 0,
                         platform: aetherflow_core::local_platform().into(),
                         keyboard_layout: our_layout,
+                        displays: aetherflow::displays::to_wire(&aetherflow::displays::detect()),
+                        edge: String::new(),
                     })),
                 })
                 .await?;

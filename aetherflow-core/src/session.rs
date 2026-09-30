@@ -122,6 +122,12 @@ where
         + Send
         + 'static,
 {
+    // Start capture before anything else: if this machine cannot capture
+    // (no permission), the session must fail, not look connected.
+    if let SessionRole::Host { capture } = &role {
+        capture.start().await?;
+    }
+
     let (sink, mut source) = stream.split();
 
     // Single writer task owns the sink; every other task sends outbound

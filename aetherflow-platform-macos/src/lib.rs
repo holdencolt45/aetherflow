@@ -313,6 +313,9 @@ mod capture {
         fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> i32;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
+        /// Deprecated but still exported. Reports whether this process's
+        /// hide took effect, which is what the re-hide check needs.
+        fn CGCursorIsVisible() -> i32;
         fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         /// Default is 0.25s. A cursor warp then freezes local motion and
         /// snaps when the interval ends. Deskflow sets this so the return
@@ -365,6 +368,11 @@ mod capture {
                 warn!("SetsCursorInBackground failed rc={rc}");
             }
         }
+    }
+
+    /// The displays, for the arrangement view (see `crate::displays`).
+    pub(super) fn displays() -> Vec<crate::DisplayInfo> {
+        VirtualDesktopLayout::describe()
     }
 
     /// Represents a single display in the virtual desktop layout.
@@ -443,6 +451,26 @@ mod capture {
 
             info!(screen_count = screens.len(), "built virtual desktop layout");
             Ok(Self { screens })
+        }
+
+        /// The displays, for the arrangement view.
+        pub(super) fn describe() -> Vec<crate::DisplayInfo> {
+            match Self::build() {
+                Ok(layout) => layout
+                    .screens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| crate::DisplayInfo {
+                        name: format!("Display {}", i + 1),
+                        x: s.x,
+                        y: s.y,
+                        w: s.width as i32,
+                        h: s.height as i32,
+                        primary: s.is_primary,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         }
 
         /// Finds which screen contains the given point.
@@ -632,6 +660,11 @@ mod capture {
         /// Which modifier keycodes we have told the peer are down.
         /// Bit per physical key so left and right Shift stay independent.
         mod_down: u16,
+        /// Hides issued since the last show. `CGDisplayHideCursor` is
+        /// counted: restore must show exactly this many times, and never
+        /// show when nothing was hidden, or the count goes negative and
+        /// the next hide does nothing — the pointer on both screens.
+        cursor_hidden: u32,
     }
 
     impl Default for CaptureState {
@@ -649,7 +682,22 @@ mod capture {
                 left_at: None,
                 restore_echo: None,
                 mod_down: 0,
+                cursor_hidden: 0,
             }
+        }
+    }
+
+    impl CaptureState {
+        /// Back to "not captured" after the cursor has been restored.
+        fn clear_entered(&mut self) {
+            self.entered = false;
+            self.warp_x = 0.0;
+            self.warp_y = 0.0;
+            self.warp_drops_left = 0;
+            self.entered_at = None;
+            self.left_at = Some(std::time::Instant::now());
+            self.mod_down = 0;
+            self.cursor_hidden = 0;
         }
     }
 
@@ -663,33 +711,40 @@ mod capture {
         Ok(event.location())
     }
 
-    /// Warps the cursor to a specific point and hides it.
-    fn warp_and_hide_cursor(point: CGPoint, display_ids: &[u32]) -> Result<()> {
+    fn cursor_visible() -> bool {
+        unsafe { CGCursorIsVisible() != 0 }
+    }
+
+    /// One hide. The display argument is ignored by macOS -- the cursor
+    /// is hidden on every display -- and each call adds to the hide
+    /// count, so hiding once per display (as this used to) just made the
+    /// count harder to balance. Deskflow hides the main display once.
+    fn hide_cursor() -> bool {
         allow_background_cursor();
+        let rc = unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+        if rc != 0 {
+            warn!("CGDisplayHideCursor failed rc={rc}");
+        }
+        rc == 0
+    }
+
+    /// Hides the cursor, then warps it to a specific point. Returns how
+    /// many hides are outstanding (0 if the hide failed).
+    fn warp_and_hide_cursor(point: CGPoint) -> Result<u32> {
+        // Hide while the cursor is still associated with the mouse.
+        // Deskflow does this order on purpose: hiding after
+        // CGAssociateMouseAndMouseCursorPosition(false) is the
+        // "cursor randomly stays visible" bug.
+        let hides = u32::from(hide_cursor());
         unsafe {
-            // Hide while the cursor is still associated with the mouse.
-            // Deskflow does this order on purpose: hiding after
-            // CGAssociateMouseAndMouseCursorPosition(false) is the
-            // "cursor randomly stays visible" bug.
-            if display_ids.is_empty() {
-                let rc = CGDisplayHideCursor(0);
-                if rc != 0 {
-                    warn!("CGDisplayHideCursor(main) failed rc={rc}");
-                }
-            }
-            for id in display_ids {
-                let rc = CGDisplayHideCursor(*id);
-                if rc != 0 {
-                    warn!("CGDisplayHideCursor({id}) failed rc={rc}");
-                }
-            }
             CGAssociateMouseAndMouseCursorPosition(false);
             let warp_rc = CGWarpMouseCursorPosition(point);
             if warp_rc != 0 {
                 warn!("CGWarpMouseCursorPosition failed rc={warp_rc}");
             }
         }
-        Ok(())
+        info!(visible = cursor_visible(), "cursor hidden for capture");
+        Ok(hides)
     }
 
     fn disable_warp_suppression() {
@@ -700,23 +755,115 @@ mod capture {
     /// Must warp *before* reassociating, or the user is left at the
     /// warp-center from capture entry. Suppression must already be ~0
     /// or the warp freezes the cursor and then snaps it.
-    fn restore_cursor(display_ids: &[u32], at: CGPoint) -> Result<()> {
+    /// `hides` is `CaptureState::cursor_hidden`: show exactly that many
+    /// times so the hide count ends at zero.
+    fn restore_cursor(hides: u32, at: CGPoint) -> Result<()> {
         disable_warp_suppression();
         allow_background_cursor();
         unsafe {
             CGWarpMouseCursorPosition(at);
-            if display_ids.is_empty() {
-                CGDisplayShowCursor(0);
-            }
-            for id in display_ids {
-                let rc = CGDisplayShowCursor(*id);
+            for _ in 0..hides {
+                let rc = CGDisplayShowCursor(CGMainDisplayID());
                 if rc != 0 {
-                    warn!("CGDisplayShowCursor({id}) failed rc={rc}");
+                    warn!("CGDisplayShowCursor failed rc={rc}");
                 }
             }
             CGAssociateMouseAndMouseCursorPosition(true);
         }
+        info!(hides, visible = cursor_visible(), "cursor restored");
         Ok(())
+    }
+
+    /// While captured, the hide can be undone behind our back: another app
+    /// becoming active resets cursor visibility, and the pointer then shows
+    /// on the Mac while the peer also has one. Hide again, a bounded number
+    /// of times so a hide that never sticks cannot run the count away.
+    const MAX_CURSOR_HIDES: u32 = 4;
+
+    fn reassert_hidden(cap_state: &mut CaptureState) {
+        if !cap_state.entered || !cursor_visible() {
+            return;
+        }
+        if cap_state.cursor_hidden >= MAX_CURSOR_HIDES {
+            return;
+        }
+        if hide_cursor() {
+            cap_state.cursor_hidden += 1;
+        }
+        warn!(
+            hides = cap_state.cursor_hidden,
+            visible = cursor_visible(),
+            "cursor became visible while captured, hid it again"
+        );
+    }
+
+    /// How far inside the edge the cursor comes back when the peer hands
+    /// control back. On the edge itself the next move is a new cross; the
+    /// portal driver saw the same bounce (see its RELEASE_INSET).
+    const RELEASE_INSET: f64 = 10.0;
+
+    /// Where the cursor reappears when the peer returns control at
+    /// `along_bp` (0..=10000) along the edge this screen was left through.
+    fn release_point(screen: &ScreenGeometry, edge: aetherflow_platform::Edge, along_bp: i32) -> CGPoint {
+        use aetherflow_platform::Edge;
+        let bp = along_bp.clamp(0, 10_000) as f64 / 10_000.0;
+        let (x, y) = (screen.x as f64, screen.y as f64);
+        let (w, h) = (screen.width as f64, screen.height as f64);
+        let inset_x = RELEASE_INSET.min((w - 1.0).max(0.0));
+        let inset_y = RELEASE_INSET.min((h - 1.0).max(0.0));
+        let along_x = x + bp * (w - 1.0).max(0.0);
+        let along_y = y + bp * (h - 1.0).max(0.0);
+        match edge {
+            Edge::Right => CGPoint::new(x + w - 1.0 - inset_x, along_y),
+            Edge::Left => CGPoint::new(x + inset_x, along_y),
+            Edge::Top => CGPoint::new(along_x, y + inset_y),
+            Edge::Bottom => CGPoint::new(along_x, y + h - 1.0 - inset_y),
+        }
+    }
+
+    /// Keep the virtual cursor inside a peer-sized box past the edge. The
+    /// peer clamps its own pointer at its far edge; without a bound here,
+    /// overshoot piled up on the Mac and the two sides disagreed about when
+    /// the hand came back -- one side released while the other still held
+    /// the pointer. The peer's size is unknown, so assume one of ours.
+    /// Host-ward motion is not clamped; that is how a return is detected.
+    fn clamp_virtual(screen: &ScreenGeometry, edge: aetherflow_platform::Edge, vx: f64, vy: f64) -> (f64, f64) {
+        use aetherflow_platform::Edge;
+        let left = screen.x as f64;
+        let top = screen.y as f64;
+        let w = screen.width as f64;
+        let h = screen.height as f64;
+        let right = left + w;
+        let bottom = top + h;
+        match edge {
+            Edge::Right => (vx.min(right + w), vy.clamp(top, (bottom - 1.0).max(top))),
+            Edge::Left => (vx.max(left - w), vy.clamp(top, (bottom - 1.0).max(top))),
+            Edge::Top => (vx.clamp(left, (right - 1.0).max(left)), vy.max(top - h)),
+            Edge::Bottom => (vx.clamp(left, (right - 1.0).max(left)), vy.min(bottom + h)),
+        }
+    }
+
+    /// No release waiting. `along_bp` is never negative.
+    pub(super) const NO_RELEASE: i32 = -1;
+
+    /// The peer pushed back over its entry edge: put the cursor back on
+    /// our edge at `along_bp` and stop capturing. No `Leave` is sent --
+    /// the peer already let go.
+    fn apply_release(cap_state: &mut CaptureState, layout: &VirtualDesktopLayout, along_bp: i32) {
+        if !cap_state.entered {
+            return;
+        }
+        let Some(screen) = layout.screens.get(cap_state.entered_screen_idx) else {
+            return;
+        };
+        let back = release_point(screen, cap_state.entered_edge, along_bp);
+        // Same warp echo as a local return; swallow it.
+        cap_state.restore_echo = Some((back.x - cap_state.warp_x, back.y - cap_state.warp_y));
+        if let Err(e) = restore_cursor(cap_state.cursor_hidden, back) {
+            warn!("failed to restore cursor: {}", e);
+        }
+        cap_state.clear_entered();
+        info!(along_bp, x = back.x, y = back.y, "peer returned control, left capture mode");
     }
 
     /// True only for the warp-to-center jump, or a leftover fragment of it
@@ -956,6 +1103,8 @@ mod capture {
         tx: mpsc::UnboundedSender<CaptureEvent>,
         running: Arc<AtomicBool>,
         edge: aetherflow_platform::Edge,
+        release_req: Arc<std::sync::atomic::AtomicI32>,
+        ready: std::sync::mpsc::SyncSender<()>,
     ) -> Result<()> {
         // Build virtual desktop layout from all displays.
         let layout = VirtualDesktopLayout::build()?;
@@ -970,6 +1119,7 @@ mod capture {
         // Create the event tap with full mask (all events).
         let tx_for_cb = tx.clone();
         let layout_for_cb = layout.clone();
+        let release_for_cb = release_req.clone();
 
         let events = [
             CGEventType::MouseMoved,
@@ -995,6 +1145,24 @@ mod capture {
             cb: Box::new(move |etype, event| {
                 // Get current capture state.
                 let mut cap_state = state_for_cb.lock().unwrap();
+
+                // A return from the peer is applied before this event, or
+                // the event would still be forwarded to a peer that let go.
+                let released = release_for_cb.swap(NO_RELEASE, Ordering::SeqCst);
+                if released != NO_RELEASE && cap_state.entered {
+                    apply_release(&mut cap_state, &layout_for_cb, released);
+                    // This move was made against the parked cursor; passing
+                    // it through would pull the cursor off the release point.
+                    if matches!(
+                        etype,
+                        CGEventType::MouseMoved
+                            | CGEventType::LeftMouseDragged
+                            | CGEventType::RightMouseDragged
+                            | CGEventType::OtherMouseDragged
+                    ) {
+                        return true;
+                    }
+                }
 
                 // Poll cursor position for ground truth.
                 let loc = match poll_cursor_position() {
@@ -1175,8 +1343,6 @@ mod capture {
                             && crossed_configured_edge
                             && layout_for_cb.is_true_outer_edge(current_screen_idx, loc.x, loc.y)
                         {
-                            let display_ids: Vec<u32> =
-                                layout_for_cb.screens.iter().map(|s| s.id).collect();
                             // Park the real OS cursor at the crossing
                             // point's own screen center (not a "target
                             // screen" -- there is no local one here, the
@@ -1188,12 +1354,16 @@ mod capture {
                                 .screen_center(current_screen_idx)
                                 .unwrap_or(CGPoint::new(loc.x, loc.y));
 
-                            if let Err(e) = warp_and_hide_cursor(center, &display_ids) {
-                                warn!("failed to warp cursor: {}", e);
-                                return true;
-                            }
+                            let hides = match warp_and_hide_cursor(center) {
+                                Ok(hides) => hides,
+                                Err(e) => {
+                                    warn!("failed to warp cursor: {}", e);
+                                    return true;
+                                }
+                            };
 
                             cap_state.entered = true;
+                            cap_state.cursor_hidden = hides;
                             cap_state.entered_screen_idx = current_screen_idx;
                             cap_state.entered_edge = edge;
                             cap_state.warp_x = center.x;
@@ -1285,11 +1455,16 @@ mod capture {
                         return true;
                     }
 
-                    cap_state.virtual_x += dx;
-                    cap_state.virtual_y += dy;
-
                     let entered_idx = cap_state.entered_screen_idx;
                     let screen = &layout_for_cb.screens[entered_idx];
+                    let (vx, vy) = clamp_virtual(
+                        screen,
+                        cap_state.entered_edge,
+                        cap_state.virtual_x + dx,
+                        cap_state.virtual_y + dy,
+                    );
+                    cap_state.virtual_x = vx;
+                    cap_state.virtual_y = vy;
                     let pulled_back = pulled_back_onto_host(
                         screen,
                         cap_state.entered_edge,
@@ -1303,8 +1478,6 @@ mod capture {
                         // desktop and release capture. Warp back to that
                         // virtual point first so the cursor does not stay
                         // parked at screen center.
-                        let display_ids: Vec<u32> =
-                            layout_for_cb.screens.iter().map(|s| s.id).collect();
                         let screen = &layout_for_cb.screens[entered_idx];
                         let back = reentry_point(
                             screen,
@@ -1317,17 +1490,10 @@ mod capture {
                         // Warp delta the next event will report. Swallow it
                         // or the cursor flings from the edge by half a screen.
                         cap_state.restore_echo = Some((back.x - cap_state.warp_x, back.y - cap_state.warp_y));
-                        if let Err(e) = restore_cursor(&display_ids, back) {
+                        if let Err(e) = restore_cursor(cap_state.cursor_hidden, back) {
                             warn!("failed to restore cursor: {}", e);
                         }
-
-                        cap_state.entered = false;
-                        cap_state.warp_x = 0.0;
-                        cap_state.warp_y = 0.0;
-                        cap_state.warp_drops_left = 0;
-                        cap_state.entered_at = None;
-                        cap_state.left_at = Some(std::time::Instant::now());
-                        cap_state.mod_down = 0;
+                        cap_state.clear_entered();
 
                         let _ = tx_for_cb.send(CaptureEvent::Leave);
                         info!(x = back.x, y = back.y, dx, dy, "left capture mode");
@@ -1357,12 +1523,12 @@ mod capture {
         };
         if tap_ref.is_null() {
             anyhow::bail!(
-                "CGEventTapCreate failed -- this almost always means the running binary \
-                 hasn't been granted Accessibility + Input Monitoring permission yet \
-                 (System Settings -> Privacy & Security). Add the built `aetherflow` \
-                 binary there and try again."
+                "macOS has not allowed AetherFlow to use the keyboard and mouse. Turn on \
+                 AetherFlow in System Settings > Privacy & Security > Accessibility and \
+                 Input Monitoring (CGEventTapCreate failed)"
             );
         }
+        let _ = ready.send(());
         let tap_port = unsafe { CFMachPort::wrap_under_create_rule(tap_ref as *mut _) };
 
         // Add the tap to the current run loop.
@@ -1383,9 +1549,20 @@ mod capture {
                 warn!("event tap was disabled, re-enabling");
                 unsafe { CGEventTapEnable(tap_ref, true) };
             }
+            {
+                // A return with the mouse still does not reach the tap
+                // callback; pick it up here.
+                let mut cap_state = state.lock().unwrap();
+                let released = release_req.swap(NO_RELEASE, Ordering::SeqCst);
+                if released != NO_RELEASE {
+                    apply_release(&mut cap_state, &layout, released);
+                }
+                reassert_hidden(&mut cap_state);
+            }
+            // Short, so a return and a lost hide are handled promptly.
             let result = CFRunLoop::run_in_mode(
                 unsafe { core_foundation::runloop::kCFRunLoopDefaultMode },
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(50),
                 false,
             );
             if result == CFRunLoopRunResult::Stopped {
@@ -1399,11 +1576,11 @@ mod capture {
         // restored rather than leaving it permanently hidden/disconnected.
         let cap_state = state.lock().unwrap();
         if cap_state.entered {
+            let hides = cap_state.cursor_hidden;
             // Restore on the actual screen we captured from, not a
             // hardcoded guess -- entered_screen_idx is always valid here
             // since it's only ever set alongside entered = true.
             let screen = &layout.screens[cap_state.entered_screen_idx];
-            let display_ids: Vec<u32> = layout.screens.iter().map(|s| s.id).collect();
             let back = reentry_point(
                 screen,
                 cap_state.entered_edge,
@@ -1412,11 +1589,98 @@ mod capture {
                 0.0,
                 0.0,
             );
-            let _ = restore_cursor(&display_ids, back);
+            let _ = restore_cursor(hides, back);
         }
 
         Ok(())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use aetherflow_platform::Edge;
+
+        fn screen() -> ScreenGeometry {
+            ScreenGeometry { id: 1, x: 0, y: 0, width: 1000, height: 500, is_primary: true }
+        }
+
+        #[test]
+        fn release_point_is_inside_the_crossed_edge_at_along_bp() {
+            let s = screen();
+            let p = release_point(&s, Edge::Right, 5_000);
+            assert_eq!((p.x, p.y), (989.0, 249.5));
+            let p = release_point(&s, Edge::Left, 0);
+            assert_eq!((p.x, p.y), (10.0, 0.0));
+            let p = release_point(&s, Edge::Top, 10_000);
+            assert_eq!((p.x, p.y), (999.0, 10.0));
+            let p = release_point(&s, Edge::Bottom, 20_000);
+            assert_eq!((p.x, p.y), (999.0, 489.0));
+        }
+
+        #[test]
+        fn released_point_is_not_a_new_cross_or_a_pull_back_miss() {
+            // Landing on the release point must count as "back on the host"
+            // for the Mac's own return test, so the two agree.
+            let s = screen();
+            for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+                let p = release_point(&s, edge, 5_000);
+                assert!(pulled_back_onto_host(&s, edge, p.x, p.y), "{edge:?}");
+            }
+        }
+
+        #[test]
+        fn overshoot_is_bounded_but_host_ward_motion_is_not() {
+            let s = screen();
+            assert_eq!(clamp_virtual(&s, Edge::Right, 50_000.0, 250.0), (2000.0, 250.0));
+            assert_eq!(clamp_virtual(&s, Edge::Right, 900.0, -40.0), (900.0, 0.0));
+            assert_eq!(clamp_virtual(&s, Edge::Left, -9_000.0, 600.0), (-1000.0, 499.0));
+            assert_eq!(clamp_virtual(&s, Edge::Top, 10.0, -9_000.0), (10.0, -500.0));
+            assert_eq!(clamp_virtual(&s, Edge::Bottom, 10.0, 9_000.0), (10.0, 1000.0));
+            // Pull-back stays detectable after a clamped overshoot.
+            let (vx, vy) = clamp_virtual(&s, Edge::Right, 50_000.0, 250.0);
+            assert!(!pulled_back_onto_host(&s, Edge::Right, vx, vy));
+            assert!(pulled_back_onto_host(&s, Edge::Right, vx - 1_010.0, vy));
+        }
+    }
+}
+
+pub use aetherflow_platform::DisplayInfo;
+
+/// This Mac's displays. Empty off macOS or when they cannot be read.
+pub fn displays() -> Vec<DisplayInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        capture::displays()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
+/// Privacy permissions this process still lacks to capture the keyboard
+/// and mouse, by their System Settings names. Empty when all are granted.
+/// macOS may answer from a per-process cache, so a grant made while this
+/// process runs can go unseen until it restarts.
+pub fn missing_input_permissions() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightListenEventAccess() -> bool;
+        }
+        // SAFETY: plain queries with no arguments.
+        let (ax, listen) = unsafe { (AXIsProcessTrusted(), CGPreflightListenEventAccess()) };
+        [(ax, "Accessibility"), (listen, "Input Monitoring")]
+            .into_iter()
+            .filter(|(ok, _)| !ok)
+            .map(|(_, name)| name)
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
 }
 
 pub struct MacOSCapture {
@@ -1428,6 +1692,10 @@ pub struct MacOSCapture {
     rx_holder: std::sync::Mutex<Option<mpsc::UnboundedReceiver<CaptureEvent>>>,
     #[cfg(target_os = "macos")]
     tx: mpsc::UnboundedSender<CaptureEvent>,
+    /// `along_bp` of a return from the peer, for the capture thread to
+    /// apply; `capture::NO_RELEASE` when there is none.
+    #[cfg(target_os = "macos")]
+    release_req: std::sync::Arc<std::sync::atomic::AtomicI32>,
     // Which single edge hands off to the peer -- see Edge doc comment in
     // aetherflow-platform: "true outer edge" alone is ambiguous whenever
     // there's more than one (every desktop has at least 4).
@@ -1448,6 +1716,9 @@ impl MacOSCapture {
                 thread: std::sync::Mutex::new(None),
                 rx_holder: std::sync::Mutex::new(Some(rx)),
                 tx,
+                release_req: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(
+                    capture::NO_RELEASE,
+                )),
                 edge,
             }
         }
@@ -1476,13 +1747,44 @@ impl InputCapture for MacOSCapture {
             let running = self.running.clone();
             let tx = self.tx.clone();
             let edge = self.edge;
+            let release_req = self.release_req.clone();
+            release_req.store(capture::NO_RELEASE, Ordering::SeqCst);
+            // The thread signals once its event tap exists. If it fails
+            // first (no permission), report that here so the session sees
+            // the error instead of "connected" with nothing captured.
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (fail_tx, fail_rx) = std::sync::mpsc::sync_channel::<String>(1);
             let handle = std::thread::spawn(move || {
-                if let Err(e) = capture::run_capture_thread(tx, running.clone(), edge) {
+                if let Err(e) =
+                    capture::run_capture_thread(tx, running.clone(), edge, release_req, ready_tx)
+                {
                     warn!("MacOSCapture thread ended: {e}");
+                    let _ = fail_tx.try_send(e.to_string());
                 }
                 running.store(false, Ordering::SeqCst);
             });
             *self.thread.lock().unwrap() = Some(handle);
+            let started = tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if ready_rx.try_recv().is_ok() {
+                        return Ok(());
+                    }
+                    if let Ok(message) = fail_rx.try_recv() {
+                        return Err(message);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_or(Ok(()));
+            if let Err(message) = started {
+                if let Some(handle) = self.thread.lock().unwrap().take() {
+                    let _ = handle.join();
+                }
+                anyhow::bail!(message);
+            }
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -1501,6 +1803,20 @@ impl InputCapture for MacOSCapture {
                 let _ = handle.join();
             }
         }
+        Ok(())
+    }
+
+    /// The peer pushed its pointer back over the entry edge. The capture
+    /// thread owns the cursor, so hand it the request and let it restore.
+    async fn release(&self, along_bp: i32) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+            self.release_req
+                .store(along_bp.clamp(0, 10_000), Ordering::SeqCst);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = along_bp;
         Ok(())
     }
 

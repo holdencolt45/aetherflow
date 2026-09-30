@@ -1,8 +1,8 @@
 # Wayland Input Driver — C + libwayland Design
 
-**Status:** Proposed (M0.5 / M1)  
-**Date:** 2026-09-16  
-**Owner:** TBD
+**Status:** Implemented. Kept for the reasoning; the code in
+`aetherflow-platform-wayland/c/` is the source of truth.  
+**Date:** 2026-09-16 (proposed), done by 2026-09-27
 
 ## 1. Goals
 
@@ -13,7 +13,7 @@
   - `zwp_virtual_keyboard_manager_v1` + keymap upload
   - `zwlr_layer_shell_v1` (edge capture)
   - `zwp_pointer_constraints_v1` + `zwp_relative_pointer_manager_v1`
-  - `zwlr_data_control_manager_v1` (future clipboard)
+  - `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` (clipboard)
 - Provide a clean C ABI that the existing Rust `aetherflow-platform-wayland` crate can call via FFI.
 
 ## 2. Non-Goals (for v1)
@@ -51,7 +51,7 @@ Wayland Compositor (Hyprland / wlroots)
 | `aether_pointer`       | Virtual pointer injection                   | C        |
 | `aether_keyboard`      | Virtual keyboard + keymap upload            | C        |
 | `aether_edge_capture`  | Layer shell + pointer constraints for edges | C        |
-| `aether_clipboard`     | Data control (future)                       | C        |
+| `aether_clipboard`     | Data control (ext, then wlr)                | C        |
 | Rust FFI wrapper       | Expose safe Rust API to the rest of AetherFlow | Rust   |
 
 ## 5. Key Design Decisions
@@ -77,27 +77,22 @@ Wayland Compositor (Hyprland / wlroots)
 - The C driver will run its own thread (similar to the current Rust design) because Wayland proxies are not thread-safe.
 - Rust communicates via a lock-free or mutex-protected command queue.
 
-## 6. Migration Plan
+## 6. Outcome
 
-1. **Phase 0** — Write this design + spike a minimal C connection + registry binder.
-2. **Phase 1** — Implement virtual pointer + virtual keyboard (no keymap yet).
-3. **Phase 2** — Add keymap upload + edge capture.
-4. **Phase 3** — Wire the C driver into `aetherflow-platform-wayland` via FFI.
-5. **Phase 4** — Deprecate / remove the old Rust `wayland-client` code.
+All phases shipped. The old Rust `wayland-client` code and generated
+bindings are gone; the crate talks to `libwayland-client` only through
+`c/`. xkbcommon is used for keymap upload. Multiple outputs come from
+`wl_output` + `zxdg_output_v1` (logical geometry).
 
-## 7. Open Questions
+Later findings that changed the design:
 
-- Should we use `wlroots` protocols directly or stay with the official wlr unstable protocols?
-- Do we want to depend on `xkbcommon` for keymap generation?
-- How do we handle multiple seats / multiple outputs?
-- Should the C driver be a separate crate (`aetherflow-platform-wayland-c`) or built as part of the existing crate?
-
-## 8. Risks
-
-- FFI complexity and ownership rules.
-- Build system complexity (mixing Rust + C).
-- Potential performance cost of crossing the FFI boundary on every input event.
-
----
-
-This document can be used as the starting point for a C implementation or as justification for staying in Rust with better abstractions.
+- KWin has no wlroots virtual-pointer/virtual-keyboard protocols, so a
+  KDE client injects through `/dev/uinput` (`aetherflow-platform-uinput`).
+- KWin only grants a pointer lock to the surface with keyboard focus; the
+  edge capture clicks its own strip through a uinput "primer" device when
+  focus was lost.
+- Hyprland 0.55+ reports a lock on a layer surface as `locked` but never
+  enforces it (only windows are locked), so a Hyprland host captures
+  through the InputCapture portal (`aetherflow-platform-portal`) instead.
+- KWin never implemented `zwlr_data_control`; the clipboard prefers
+  `ext_data_control_manager_v1`.

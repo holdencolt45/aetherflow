@@ -10,6 +10,7 @@ use aetherflow_platform::keyboard_layout::{
 };
 #[cfg(target_os = "macos")]
 use aetherflow_platform::keyboard_layout::{apple_layout_name_from_defaults, xkb_from_apple_name};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 /// What this machine puts in its Hello: the host's layout, or empty on a

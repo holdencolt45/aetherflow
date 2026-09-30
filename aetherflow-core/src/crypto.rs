@@ -1,5 +1,7 @@
-//! TLS certificate management: self-signed cert generation/loading, and a
-//! Trust-On-First-Use (TOFU) fingerprint-based server certificate verifier.
+//! TLS certificate management: self-signed cert generation/loading, and
+//! fingerprint pinning in both directions. The client pins the one server
+//! it pairs with; the server accepts only clients whose certificate is
+//! among its paired computers.
 
 use anyhow::{Context, Result};
 use rcgen::{generate_simple_self_signed, CertifiedKey};
@@ -76,23 +78,32 @@ impl CertManager {
         Ok((certs, key))
     }
 
+    /// Server config that requires a client certificate and accepts it
+    /// only if its fingerprint is saved as a paired computer in this data
+    /// directory. The list is read per handshake, so pairing takes effect
+    /// without a restart.
     pub fn build_server_config(&self) -> Result<rustls::ServerConfig> {
         ensure_crypto_provider();
         let (certs, key) = self.get_or_create_identity()?;
+        let verifier = PairedClientVerifier {
+            pairs: crate::pairing::PairManager::new(self.data_dir.clone()),
+        };
         let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
+            .with_client_cert_verifier(Arc::new(verifier))
             .with_single_cert(certs, key)?;
         Ok(config)
     }
 
     /// Builds a client config that trusts exactly one peer, identified by the
-    /// SHA-256 fingerprint of its certificate (TOFU pairing model).
+    /// SHA-256 fingerprint of its certificate (TOFU pairing model), and
+    /// presents our own certificate so the peer can check we are paired.
     pub fn build_client_config(&self, expected_fingerprint: [u8; 32]) -> Result<rustls::ClientConfig> {
         ensure_crypto_provider();
+        let (certs, key) = self.get_or_create_identity()?;
         let config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(FingerprintVerifier { expected_fingerprint }))
-            .with_no_client_auth();
+            .with_client_auth_cert(certs, key)?;
         Ok(config)
     }
 }
@@ -128,6 +139,80 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
         } else {
             Err(rustls::Error::General(
                 "peer certificate fingerprint does not match pinned fingerprint".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Accepts a client only if its certificate fingerprint belongs to a
+/// paired computer. Without this, anyone who reached the port would be
+/// sent this machine's keyboard and mouse.
+struct PairedClientVerifier {
+    pairs: crate::pairing::PairManager,
+}
+
+impl std::fmt::Debug for PairedClientVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairedClientVerifier")
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for PairedClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let actual = fingerprint_of(end_entity.as_ref());
+        if self.pairs.paired_fingerprints().contains(&actual) {
+            Ok(rustls::server::danger::ClientCertVerified::assertion())
+        } else {
+            tracing::warn!(
+                "refused a computer that is not paired (key {}…)",
+                hex::encode(&actual[..8])
+            );
+            // Sends the peer an access_denied alert it can explain.
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
             ))
         }
     }

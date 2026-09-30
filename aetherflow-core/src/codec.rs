@@ -67,6 +67,15 @@ mod tests {
                 stream_id: 0,
                 platform: "macos".into(),
                 keyboard_layout: String::new(),
+                displays: vec![aetherflow_proto::v1::Display {
+                    name: "Studio Display".into(),
+                    x: -2560,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    primary: true,
+                }],
+                edge: "right".into(),
             })),
         };
 

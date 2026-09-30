@@ -1,11 +1,13 @@
 //! Install the driver this desktop can run.
 //!
 //! Does not start AetherFlow. Does not open a port. Host is a flag the
-//! user passes. It is not inferred from the desktop.
+//! user passes. It is not inferred from the desktop. The screen name is
+//! this machine's hostname.
 
 use aetherflow_install::{
-    decide, desktop_name, detect, install_hyprland, install_kde, role_name, Decision,
-    DesktopEnv, InstallLayout, RoleChoice,
+    active_firewalls, decide, desktop_name, detect, firewall_hint, hostname, install_hyprland,
+    install_kde, role_name,
+    set_screen_name, Decision, DesktopEnv, InstallLayout, RoleChoice, ScreenName, DEFAULT_PORT,
 };
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -56,11 +58,15 @@ fn main() -> Result<()> {
             driver,
             role,
         } => {
+            let name = hostname()?;
             println!(
-                "desktop={}\ndriver={driver}\nrole={}\n",
+                "desktop={}\ndriver={driver}\nrole={}\nscreen_name={name}\n",
                 desktop_name(desktop),
                 role_name(role)
             );
+            if let Some(hint) = firewall_hint(role, &active_firewalls(), DEFAULT_PORT) {
+                println!("{hint}\n");
+            }
             if !args.apply {
                 println!("Dry run. Nothing copied. Pass --apply to install the {driver} driver.");
                 println!("This does not start AetherFlow and does not open a port.");
@@ -74,6 +80,12 @@ fn main() -> Result<()> {
             }
             println!("Installed the {driver} driver.");
             println!("Record: {}", layout.record_path.display());
+            match set_screen_name(&layout.gui_config_path, &name)? {
+                ScreenName::Set(name) => println!("Screen name: {name}"),
+                ScreenName::Kept(kept) => println!(
+                    "Screen name: kept {kept} (already set; not replaced with {name})"
+                ),
+            }
             println!("The window is on the app menu. It is not running. Nothing is listening.");
             Ok(())
         }
@@ -86,6 +98,8 @@ fn layout_for(prefix: &Option<PathBuf>) -> Result<InstallLayout> {
             bin_dir: prefix.join("bin"),
             applications_dir: prefix.join("share").join("applications"),
             record_path: prefix.join("config").join("install.toml"),
+            gui_config_path: prefix.join("data").join("gui.toml"),
+            icons_dir: prefix.join("share").join("icons").join("hicolor"),
         });
     }
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
@@ -93,6 +107,11 @@ fn layout_for(prefix: &Option<PathBuf>) -> Result<InstallLayout> {
     if home.as_os_str().is_empty() {
         bail!("HOME is empty");
     }
+    // Same directory the app reads: $XDG_DATA_HOME/aetherflow, else ~/.local/share/aetherflow.
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local").join("share"));
     Ok(InstallLayout {
         bin_dir: home.join(".local").join("bin"),
         applications_dir: home
@@ -103,5 +122,7 @@ fn layout_for(prefix: &Option<PathBuf>) -> Result<InstallLayout> {
             .join(".config")
             .join("aetherflow")
             .join("install.toml"),
+        gui_config_path: data_home.join("aetherflow").join("gui.toml"),
+        icons_dir: data_home.join("icons").join("hicolor"),
     })
 }

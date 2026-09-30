@@ -14,7 +14,7 @@ install -Dm644 packaging/linux/aetherflow-gui.desktop ~/.local/share/application
 
 Do not run it as a systemd system service. A system service has no desktop session, so it cannot see the pointer.
 
-The installer detects the desktop. On Hyprland it copies the current driver. On KDE Plasma it copies the uinput client driver only when `--role client` is passed. KDE cannot be the host. On GNOME and COSMIC it stops and installs nothing. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan. It does not start AetherFlow and does not open a port.
+The installer detects the desktop. On Hyprland it copies the current driver. On KDE Plasma it copies the uinput driver for either role. KDE can be the host or the client. On GNOME and COSMIC it stops and installs nothing. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan. It does not start AetherFlow and does not open a port.
 
 ```sh
 cargo build -p aetherflow-install
@@ -41,7 +41,7 @@ The installer is Rust. It must support more than one Linux desktop. On each mach
 Desktops in scope:
 
 - **Hyprland.** Current driver: virtual pointer and keyboard, plus a layer-shell edge strip. A screen disappearing must not abort the session (`wl_registry.global_remove` is required).
-- **KDE Plasma.** KWin does not offer those wlroots protocols. A client injects with `/dev/uinput` (`aetherflow-platform-uinput`). That device is relative only, so the pointer is not warped to the entry edge, and NumLock is not locked on it. Capture still needs a KDE path. Do not call uinput “KDE host support.” `kde-host-support` stays unmerged.
+- **KDE Plasma.** KWin does not offer those wlroots protocols. As a client it injects with `/dev/uinput` (`aetherflow-platform-uinput`): an absolute pointer that is placed on the entry edge, pushed back to return, with Caps Lock synced. As a host it captures with a layer-shell edge strip and a pointer lock, and uses a uinput click to give the strip keyboard focus, because KWin grants the lock only to the focused surface.
 - **GNOME.** No wlroots virtual pointer or layer shell. The driver is the Remote Desktop and Input Capture portals, not the Hyprland protocols.
 - **COSMIC.** Has layer shell. Does not speak the wlroots virtual-pointer protocol, and its portal does not implement Input Capture or Remote Desktop. It needs its own compositor protocols, or uinput for injection. Do not install the Hyprland driver and hope.
 
