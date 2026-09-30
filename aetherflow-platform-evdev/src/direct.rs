@@ -86,11 +86,7 @@ impl InputCapture for DirectCapture {
     fn event_stream(&self) -> EventStream<CaptureEvent> {
         let captured = self.captured.clone();
         let inner = self.inner.event_stream().map(move |ev| {
-            match ev {
-                CaptureEvent::Leave => captured.store(true, Ordering::SeqCst),
-                CaptureEvent::Enter { .. } => captured.store(false, Ordering::SeqCst),
-                _ => {}
-            }
+            track_capture(&ev, &captured);
             ev
         });
         match self.extras.lock().unwrap().take() {
@@ -108,6 +104,17 @@ impl InputCapture for DirectCapture {
 impl Drop for DirectCapture {
     fn drop(&mut self) {
         self.stop_worker();
+    }
+}
+
+/// Updates whether the peer has control from a capture event. The names are
+/// from the peer's side: `Enter` is sent to it when the pointer reaches the
+/// edge and control goes across, `Leave` when control comes back.
+fn track_capture(ev: &CaptureEvent, captured: &AtomicBool) {
+    match ev {
+        CaptureEvent::Enter { .. } => captured.store(true, Ordering::SeqCst),
+        CaptureEvent::Leave => captured.store(false, Ordering::SeqCst),
+        _ => {}
     }
 }
 
@@ -297,5 +304,32 @@ fn denied(path: &std::path::Path, e: std::io::Error) -> anyhow::Error {
         )
     } else {
         anyhow::anyhow!("cannot open {}: {e}", path.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peer_has_control_from_enter_until_leave() {
+        let captured = AtomicBool::new(false);
+        track_capture(&CaptureEvent::Enter { x: 0, y: 0, host_w: 1, host_h: 1 }, &captured);
+        assert!(captured.load(Ordering::SeqCst));
+        track_capture(&CaptureEvent::Motion { dx: 1.0, dy: 0.0 }, &captured);
+        assert!(captured.load(Ordering::SeqCst));
+        track_capture(&CaptureEvent::Leave, &captured);
+        assert!(!captured.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn keys_are_only_sent_while_the_peer_has_control() {
+        let (tx, mut rx) = unbounded_channel();
+        let captured = AtomicBool::new(false);
+        send(&tx, &captured, 0x68, true);
+        assert!(rx.try_recv().is_err());
+        captured.store(true, Ordering::SeqCst);
+        send(&tx, &captured, 0x68, true);
+        assert!(matches!(rx.try_recv(), Ok(CaptureEvent::Key { hid_usage: 0x68, state: KeyState::Pressed })));
     }
 }

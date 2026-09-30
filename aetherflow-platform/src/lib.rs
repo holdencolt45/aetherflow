@@ -61,9 +61,10 @@ pub struct DisplayInfo {
 }
 
 /// Emitted by an `InputCapture` implementation when the cursor crosses a
-/// screen edge (Leave = about to hand control to a peer) or comes back
-/// (Enter = control returned, with the position it re-entered at). While
-/// captured (between Leave and the next Enter), `Motion`/`Button`/`Key`
+/// screen edge. The names are the peer's: `Enter` is what the peer is told
+/// when the pointer reaches the edge and control goes across (with the
+/// position it left at), `Leave` when control comes back. While the peer has
+/// control (between `Enter` and the next `Leave`), `Motion`/`Button`/`Key`
 /// stream the real device's activity so the host can forward it to
 /// whichever peer now "owns" input.
 #[derive(Debug, Clone, PartialEq)]
