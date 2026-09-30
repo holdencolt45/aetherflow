@@ -46,7 +46,10 @@ something; if an item is done, move it into the table above.
   usages (`consumer.rs`). Verified on 2026-09-30, Mac host with a Logitech MX
   Keys S for Mac to a Hyprland Linux client: volume up and down, mute and
   brightness up and down arrive and act on the client and do not also act on
-  the Mac. Not yet exercised: play/pause, next, previous. Not built:
+  the Mac. Play/pause, next and previous were then checked against a
+  browser test page: each press arrived as the matching media-session action
+  and changed the video, with the counts in the Mac's log matching the page.
+  Not built:
   injecting them on a Mac client (needs system-defined events), Search and
   Do Not Disturb from the Mac host, and a Windows run (Windows converts them
   through the same table but has not been tried). Keyboards seen so far:

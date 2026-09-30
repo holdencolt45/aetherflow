@@ -20,18 +20,18 @@ held.
 
 | Key | Printed | Sends | Forwarded |
 |---|---|---|---|
-| F1 | brightness down | Consumer `0x70` | yes |
-| F2 | brightness up | Consumer `0x6F` | yes |
+| F1 | brightness down | Consumer `0x70` | yes, verified |
+| F2 | brightness up | Consumer `0x6F` | yes, verified |
 | F3, F4 | keyboard backlight down, up | Logitech vendor page `0xFF43` | no, it only changes the keyboard's own light |
 | F5 | dictation | Control tapped twice | as two ordinary Control taps |
 | F6 | emoji | Control + Command + Space | as an ordinary chord |
 | F7 | mic mute | nothing seen | no |
-| F8 | previous | Consumer `0xB6` | yes |
-| F9 | play/pause | Consumer `0xCD` | yes |
-| F10 | next | Consumer `0xB5` | yes |
-| F11 | mute | Consumer `0xE2` | yes |
-| F12 | volume down | Consumer `0xEA` | yes |
-| 13th key | volume up | Consumer `0xE9` | yes |
+| F8 | previous | Consumer `0xB6` | yes, verified |
+| F9 | play/pause | Consumer `0xCD` | yes, verified |
+| F10 | next | Consumer `0xB5` | yes, verified |
+| F11 | mute | Consumer `0xE2` | yes, verified |
+| F12 | volume down | Consumer `0xEA` | yes, verified |
+| 13th key | volume up | Consumer `0xE9` | yes, verified |
 | F13 to F15 | Easy-Switch 1 to 3 | nothing, handled by the keyboard | no |
 | F16 | (notes/panel) | nothing seen | no |
 | F17 | screen capture | Command + Shift + a letter or digit | as an ordinary chord |
