@@ -112,6 +112,8 @@ pub struct SessionConfig {
     /// When true, the injecting side locks NumLock so a number pad on
     /// the other computer types digits. Install default is true.
     pub numpad: bool,
+    /// Keyboard profile setting (`auto`, `generic` or a profile id).
+    pub keyboard_profile: String,
 }
 
 pub struct SessionHandle {
@@ -335,7 +337,7 @@ async fn run_configured(
         }
     }
     let cert_mgr = CertManager::new(dir.clone());
-    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad)
+    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad, &cfg.keyboard_profile)
         .map_err(setup)?;
     let clip = build_clipboard(cfg.clipboard).map_err(setup)?;
     let (external, _sync_task) = match &cfg.sync_dir {
@@ -501,6 +503,7 @@ pub fn build_session_role(
     edge: Edge,
     flatten_mac_accel: bool,
     numpad: bool,
+    _keyboard_profile: &str,
 ) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
 
@@ -569,12 +572,13 @@ pub fn build_session_role(
     edge: Edge,
     _flatten_mac_accel: bool,
     _numpad: bool,
+    keyboard_profile: &str,
 ) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
     match role {
         MachineRole::Host => Ok(SessionRole::Host {
-            capture: Arc::new(MacOSCapture::with_edge(edge)),
+            capture: Arc::new(MacOSCapture::with_edge(edge).with_keyboard_profile(keyboard_profile)),
         }),
         MachineRole::Client => Ok(SessionRole::Client {
             injector: Arc::new(MacOSInjector::new()),
@@ -588,6 +592,7 @@ pub fn build_session_role(
     edge: Edge,
     _flatten_mac_accel: bool,
     _numpad: bool,
+    _keyboard_profile: &str,
 ) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
@@ -607,6 +612,7 @@ pub fn build_session_role(
     _edge: Edge,
     _flatten_mac_accel: bool,
     _numpad: bool,
+    _keyboard_profile: &str,
 ) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }
@@ -690,4 +696,13 @@ mod tests {
         assert!(e.downcast_ref::<SetupError>().is_some());
         assert!(anyhow::anyhow!("refused").downcast_ref::<SetupError>().is_none());
     }
+}
+
+/// The keyboards attached to this computer, for choosing a keyboard profile.
+/// Only macOS reports them today; elsewhere the list is empty.
+pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
+    #[cfg(target_os = "macos")]
+    return aetherflow_platform_macos::detected_keyboards();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
 }

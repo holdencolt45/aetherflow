@@ -235,7 +235,7 @@ async fn main() -> Result<()> {
             let server_config = cert_mgr.build_server_config()?;
             let acceptor = TlsAcceptor::from(Arc::new(server_config));
             let session_role =
-                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad)?;
+                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad, aetherflow_platform::keyboards::AUTO)?;
             let clip = build_clipboard(clipboard)?;
             let (external, _sync_task) = match &sync_dir {
                 Some(dir) => {
@@ -274,7 +274,7 @@ async fn main() -> Result<()> {
             let connector = TlsConnector::from(Arc::new(client_config));
             let client = AetherClient::new(connector);
             let session_role =
-                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad)?;
+                aetherflow::build_session_role(role.into(), edge.into(), flatten_mac_accel, numpad, aetherflow_platform::keyboards::AUTO)?;
             let clip = build_clipboard(clipboard)?;
             let (external, _sync_task) = match &sync_dir {
                 Some(dir) => {

@@ -53,7 +53,13 @@ pub(crate) use aetherflow_platform::entry;
 #[cfg(target_os = "macos")]
 mod hid_survey;
 #[cfg(target_os = "macos")]
-pub use hid_survey::start_key_survey;
+pub use hid_survey::{detected_keyboards, start_key_survey};
+
+/// The keyboards attached to this Mac. Always empty off macOS.
+#[cfg(not(target_os = "macos"))]
+pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
+    Vec::new()
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -1321,8 +1327,14 @@ mod capture {
         running: Arc<AtomicBool>,
         edge: aetherflow_platform::Edge,
         release_req: Arc<std::sync::atomic::AtomicI32>,
+        keyboard_profile: &str,
         ready: std::sync::mpsc::SyncSender<()>,
     ) -> Result<()> {
+        let profile = aetherflow_platform::keyboards::resolve(
+            keyboard_profile,
+            &crate::detected_keyboards(),
+        );
+        info!(setting = keyboard_profile, profile = %profile.id, "keyboard profile");
         // Build virtual desktop layout from all displays.
         let layout = VirtualDesktopLayout::build()?;
         // A warp otherwise freezes the cursor for 250ms and then snaps.
@@ -1389,6 +1401,10 @@ mod capture {
                 return false;
             };
             if !captured {
+                return false;
+            }
+            // This keyboard's profile keeps the key on this Mac.
+            if !profile.forwards(wire) {
                 return false;
             }
             let repeat = (key_flags & 1) != 0;
@@ -1969,6 +1985,8 @@ pub struct MacOSCapture {
     // aetherflow-platform: "true outer edge" alone is ambiguous whenever
     // there's more than one (every desktop has at least 4).
     edge: aetherflow_platform::Edge,
+    /// Keyboard profile setting, resolved when capture starts.
+    keyboard_profile: String,
 }
 
 impl MacOSCapture {
@@ -1989,12 +2007,19 @@ impl MacOSCapture {
                     capture::NO_RELEASE,
                 )),
                 edge,
+                keyboard_profile: aetherflow_platform::keyboards::AUTO.into(),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self { edge }
+            Self { edge, keyboard_profile: aetherflow_platform::keyboards::AUTO.into() }
         }
+    }
+
+    /// Which keyboard profile to use: `auto`, `generic` or a profile id.
+    pub fn with_keyboard_profile(mut self, setting: &str) -> Self {
+        self.keyboard_profile = setting.to_string();
+        self
     }
 }
 
@@ -2016,6 +2041,7 @@ impl InputCapture for MacOSCapture {
             let running = self.running.clone();
             let tx = self.tx.clone();
             let edge = self.edge;
+            let keyboard_profile = self.keyboard_profile.clone();
             let release_req = self.release_req.clone();
             release_req.store(capture::NO_RELEASE, Ordering::SeqCst);
             // The thread signals once its event tap exists. If it fails
@@ -2025,7 +2051,7 @@ impl InputCapture for MacOSCapture {
             let (fail_tx, fail_rx) = std::sync::mpsc::sync_channel::<String>(1);
             let handle = std::thread::spawn(move || {
                 if let Err(e) =
-                    capture::run_capture_thread(tx, running.clone(), edge, release_req, ready_tx)
+                    capture::run_capture_thread(tx, running.clone(), edge, release_req, &keyboard_profile, ready_tx)
                 {
                     warn!("MacOSCapture thread ended: {e}");
                     let _ = fail_tx.try_send(e.to_string());

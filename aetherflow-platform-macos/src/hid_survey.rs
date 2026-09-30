@@ -39,6 +39,15 @@ extern "C" {
     fn IOHIDElementGetUsage(element: IOHIDElementRef) -> u32;
     fn IOHIDElementGetDevice(element: IOHIDElementRef) -> IOHIDDeviceRef;
     fn IOHIDDeviceGetProperty(device: IOHIDDeviceRef, key: CFStringRef) -> CFTypeRef;
+    fn IOHIDManagerCopyDevices(manager: IOHIDManagerRef) -> *const c_void;
+    fn IOHIDManagerClose(manager: IOHIDManagerRef, options: u32) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFSetGetCount(set: *const c_void) -> isize;
+    fn CFSetGetValues(set: *const c_void, values: *mut *const c_void);
+    fn CFRelease(cf: *const c_void);
 }
 
 fn property(device: IOHIDDeviceRef, key: &str) -> Option<CFType> {
@@ -163,4 +172,48 @@ pub fn start_key_survey() {
             warn!("key survey: could not start its thread: {e}");
         }
     });
+}
+
+/// The keyboards attached now, one entry per vendor, product and name (a
+/// keyboard shows up once per HID interface). Empty if macOS will not list
+/// them, for example before Input Monitoring is granted.
+pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
+    use aetherflow_platform::keyboards::Detected;
+    let mut found: Vec<Detected> = Vec::new();
+    let devices = CFArray::from_CFTypes(&[matching(0x01, 0x06)]);
+    // SAFETY: plain IOKit calls; the manager is released before returning and
+    // the device set is only read while it is alive.
+    unsafe {
+        let manager = IOHIDManagerCreate(std::ptr::null(), 0);
+        if manager.is_null() {
+            return found;
+        }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, devices.as_concrete_TypeRef());
+        if IOHIDManagerOpen(manager, 0) == 0 {
+            let set = IOHIDManagerCopyDevices(manager);
+            if !set.is_null() {
+                let count = CFSetGetCount(set).max(0) as usize;
+                let mut values = vec![std::ptr::null(); count];
+                CFSetGetValues(set, values.as_mut_ptr());
+                for device in values {
+                    if device.is_null() {
+                        continue;
+                    }
+                    let device = device as IOHIDDeviceRef;
+                    let kb = Detected {
+                        vendor: number(device, "VendorID") as u16,
+                        product: number(device, "ProductID") as u16,
+                        name: text(device, "Product"),
+                    };
+                    if !found.contains(&kb) {
+                        found.push(kb);
+                    }
+                }
+                CFRelease(set);
+            }
+            IOHIDManagerClose(manager, 0);
+        }
+        CFRelease(manager as *const c_void);
+    }
+    found
 }

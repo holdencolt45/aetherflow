@@ -33,6 +33,10 @@ const LOG_CAP: usize = 500;
 /// How often the window asks launchd/systemd whether the service is up.
 const SERVICE_POLL: Duration = Duration::from_secs(2);
 
+/// The keyboard profile picker does something only where the host reports
+/// its keyboards, which is macOS today.
+const KEYBOARD_PICKER: bool = cfg!(target_os = "macos");
+
 const ICON_PNG: &[u8] = if cfg!(target_os = "macos") {
     include_bytes!("../assets/icon-macos-256.png")
 } else {
@@ -146,6 +150,9 @@ struct App {
     permissions: Option<permissions::Permissions>,
     permissions_checked: Option<Instant>,
     permissions_requested: bool,
+    /// Keyboards attached now, refreshed every few seconds (macOS only).
+    keyboards: Vec<aetherflow_platform::keyboards::Detected>,
+    keyboards_checked: Option<Instant>,
     #[cfg(target_os = "windows")]
     tray: Option<tray_win::WinTray>,
 }
@@ -363,6 +370,19 @@ impl App {
             self.last_error = Some(format!("{e:#}"));
         }
         self.refresh_service(true);
+    }
+
+    /// Re-read the attached keyboards every few seconds, so the picker can
+    /// say which one Auto found.
+    fn refresh_keyboards(&mut self) {
+        if !KEYBOARD_PICKER {
+            return;
+        }
+        if self.keyboards_checked.is_some_and(|at| at.elapsed() < SERVICE_POLL) {
+            return;
+        }
+        self.keyboards = aetherflow::detected_keyboards();
+        self.keyboards_checked = Some(Instant::now());
     }
 
     /// Re-check macOS permissions every couple of seconds; the first time
@@ -633,7 +653,39 @@ impl App {
         });
     }
 
+    /// Which keyboard profile the host uses. Auto reads the attached
+    /// keyboards; naming one overrides it.
+    fn keyboard_profile_row(&mut self, g: &mut widgets::Group<'_>) {
+        use aetherflow_platform::keyboards::{self, AUTO};
+        let host = self.cfg.role == MachineRole::Host;
+        let detected = keyboards::resolve(AUTO, &self.keyboards);
+        let auto_label = format!("Auto ({})", detected.name);
+        let selected = match self.cfg.keyboard_profile.as_str() {
+            "" | AUTO => auto_label.clone(),
+            id => keyboards::find(id).map_or_else(|| auto_label.clone(), |p| p.name.clone()),
+        };
+        let detail = if host {
+            "Which keyboard's keys to share. Auto picks from the keyboards plugged in."
+        } else {
+            "The computer with the keyboard and mouse sets this."
+        };
+        g.row_with_detail("Keyboard", Some(detail), |ui| {
+            ui.add_enabled_ui(host, |ui| {
+                egui::ComboBox::from_id_salt("keyboard_profile")
+                    .selected_text(selected)
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.keyboard_profile, AUTO.to_string(), auto_label);
+                        for p in keyboards::profiles() {
+                            ui.selectable_value(&mut self.cfg.keyboard_profile, p.id.clone(), p.name.clone());
+                        }
+                    });
+            });
+        });
+    }
+
     fn options(&mut self, ui: &mut egui::Ui) {
+        self.refresh_keyboards();
         let client = self.cfg.role == MachineRole::Client;
         widgets::section(ui, "Options", |g| {
             g.row("Share Clipboard", |ui| widgets::switch(ui, &mut self.cfg.clipboard));
@@ -647,6 +699,9 @@ impl App {
                 Some("Keeps Num Lock on for the computer being controlled."),
                 |ui| widgets::switch(ui, &mut self.cfg.numpad),
             );
+            if KEYBOARD_PICKER {
+                self.keyboard_profile_row(g);
+            }
             g.row_with_detail(
                 "Keyboard Layout",
                 Some("Used when the other computer doesn't report one."),
@@ -1347,6 +1402,8 @@ fn run_window() -> eframe::Result<()> {
                 permissions: None,
                 permissions_checked: None,
                 permissions_requested: false,
+                keyboards: Vec::new(),
+                keyboards_checked: None,
                 #[cfg(target_os = "windows")]
                 tray: tray_win::WinTray::new(cc),
             };

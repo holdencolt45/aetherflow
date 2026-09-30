@@ -30,6 +30,11 @@ pub struct GuiConfig {
     /// XKB layout used only when the host does not report one. Empty means us.
     #[serde(default)]
     pub keyboard_layout: String,
+    /// Which keyboard profile the host uses: `auto`, `generic`, or a profile
+    /// id from `aetherflow_platform::keyboards`. Files written before this
+    /// option existed mean `auto`.
+    #[serde(default = "default_keyboard_profile")]
+    pub keyboard_profile: String,
     /// The window has asked whether to run as a background service.
     #[serde(default)]
     pub service_prompted: bool,
@@ -71,6 +76,7 @@ impl Default for GuiConfig {
             flatten_mac_accel: true,
             numpad: true,
             keyboard_layout: String::new(),
+            keyboard_profile: default_keyboard_profile(),
             service_prompted: false,
             restart_on_failure: true,
         }
@@ -79,6 +85,10 @@ impl Default for GuiConfig {
 
 fn default_numpad() -> bool {
     true
+}
+
+fn default_keyboard_profile() -> String {
+    aetherflow_platform::keyboards::AUTO.into()
 }
 
 impl GuiConfig {
@@ -109,6 +119,7 @@ impl GuiConfig {
             flatten_mac_accel: self.flatten_mac_accel,
             sync_dir: None,
             numpad: self.numpad,
+            keyboard_profile: self.keyboard_profile.clone(),
         })
     }
 }
@@ -159,6 +170,12 @@ clipboard = true
         std::fs::write(path(&dir), old).unwrap();
         assert!(load(&dir).unwrap().flatten_mac_accel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_config_without_keyboard_profile_means_auto() {
+        let cfg: GuiConfig = toml::from_str("screen_name = \"desk\"\n").unwrap();
+        assert_eq!(cfg.keyboard_profile, "auto");
     }
 
     #[test]

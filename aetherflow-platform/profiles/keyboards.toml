@@ -1,0 +1,23 @@
+# Keyboard profiles. Adding a keyboard is adding an entry here, not code.
+#
+# A profile is chosen automatically when a connected keyboard matches its
+# `vendor` and either one of its `products` or one of its `name_contains`
+# fragments (case-insensitive), or by name in Settings. Anything else uses
+# the built-in "generic" profile, which forwards every media key in
+# `consumer.rs`.
+#
+# `skip_media` lists media keys (wire values from `consumer.rs`, page in the
+# high bits) that the host keeps for itself instead of forwarding.
+#
+# Only add a keyboard once its keys have been surveyed on real hardware; see
+# docs/agent-keyboard-setup.md. Unverified expectations live in
+# docs/keyboard-reference.md.
+
+[[keyboard]]
+id = "logitech-mx-keys-s-mac"
+name = "Logitech MX Keys S for Mac"
+vendor = 0x046d
+products = [0xb37c]
+name_contains = ["mx keys s mac"]
+skip_media = []
+notes = "Verified 2026-09-30. Volume, playback and brightness forward; the F3/F4 backlight keys and Easy-Switch keys are handled by the keyboard."
