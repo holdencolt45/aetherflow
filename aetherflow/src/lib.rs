@@ -531,8 +531,25 @@ pub fn build_session_role(
             }
         }
         MachineRole::Client => {
-            let injector = WaylandInjector::connect()
-                .context("failed to connect to the local Wayland compositor")?;
+            let injector = match WaylandInjector::connect() {
+                Ok(injector) => injector,
+                Err(e) if std::env::var_os("WAYLAND_DISPLAY").is_none() => {
+                    // Before anyone is logged in (the display manager's
+                    // login screen) the service runs as root with no
+                    // compositor to talk to. The keyboard still reaches the
+                    // login screen through /dev/uinput; there is no monitor
+                    // layout, so the pointer is not placed on arrival.
+                    tracing::warn!("no Wayland compositor ({e:#}); injecting via /dev/uinput");
+                    let uinput = aetherflow_platform_uinput::UinputInjector::new()
+                        .context("no Wayland compositor, and /dev/uinput is unavailable")?;
+                    return Ok(SessionRole::Client {
+                        injector: Arc::new(uinput),
+                    });
+                }
+                Err(e) => {
+                    return Err(e.context("failed to connect to the local Wayland compositor"))
+                }
+            };
             // Hyprland has both protocols. Keep that path, including Mac
             // pointer-acceleration flattening and the number-pad lock.
             // uinput is only for a compositor that has neither -- it does

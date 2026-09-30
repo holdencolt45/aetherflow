@@ -1,0 +1,16 @@
+[Unit]
+Description=AetherFlow keyboard and mouse sharing at the login screen
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=AETHERFLOW_USER=@USER@
+Environment=AETHERFLOW_BIN=/usr/local/bin/aetherflow
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/aetherflow-login-client
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

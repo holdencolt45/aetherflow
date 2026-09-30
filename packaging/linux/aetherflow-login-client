@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs the AetherFlow client while nobody is logged in, so the host's
+# keyboard can type at the display manager's login screen. Started by
+# aetherflow-login.service as root; input goes in through /dev/uinput.
+#
+# It reads the connection settings the desktop app saved (gui.toml) and
+# steps aside as soon as a person has a session: the app's own service
+# takes over from there, and two clients must not share one host.
+#
+# Environment: AETHERFLOW_USER (whose settings to use), AETHERFLOW_BIN.
+set -u
+
+user=${AETHERFLOW_USER:?AETHERFLOW_USER is not set}
+bin=${AETHERFLOW_BIN:-/usr/local/bin/aetherflow}
+home=$(getent passwd "$user" | cut -d: -f6)
+export HOME=$home XDG_DATA_HOME=$home/.local/share XDG_CONFIG_HOME=$home/.config
+conf=$XDG_DATA_HOME/aetherflow/gui.toml
+
+setting() { sed -n "s/^$1 *= *\"\{0,1\}\([^\"]*\)\"\{0,1\} *$/\1/p" "$conf" | head -n1; }
+
+person_is_logged_in() {
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p Class --value)" = user ] &&
+      [ "$(loginctl show-session "$id" -p Remote --value)" = no ] && return 0
+  done
+  return 1
+}
+
+while :; do
+  if person_is_logged_in; then sleep 5; continue; fi
+  if [ ! -r "$conf" ]; then
+    echo "no settings at $conf yet; open AetherFlow once and connect" >&2
+    sleep 30; continue
+  fi
+  if [ "$(setting mode)" = Listen ]; then
+    args=(serve --addr "$(setting listen_addr)" --name "$(setting screen_name)")
+  else
+    args=(connect --host "$(setting connect_host)" --port "$(setting connect_port)" --peer "$(setting peer_name)")
+  fi
+  "$bin" "${args[@]}" --role client --clipboard false &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && ! person_is_logged_in; do sleep 2; done
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  sleep 5   # a host refuses a reconnect made right after a drop
+done
