@@ -63,7 +63,7 @@ on the host.
 |---|---|---|
 | Volume wheel | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` on interface 1 | yes, verified: 11 clicks on the KDE host raised a Hyprland client 40% to 95% and left the host's volume alone |
 | Mute | `KEY_MUTE`, same interface | forwarded (two presses logged); the client's state was not checked |
-| Play/pause | Consumer `0xCD` | forwarded (two presses logged on the host); the client's player was not checked |
+| Play/pause | Consumer `0xCD` | yes, verified: the client's player responded |
 | Next, previous | the same interface's Consumer usages | no press was seen by the host, so untested |
 | G1 to G5 | its onboard profile types `1` to `5` | as those digits, the way the keyboard sends them; not reprogrammed |
 | M1 to M3, MR, Game Mode, backlight | handled by the keyboard | no |
