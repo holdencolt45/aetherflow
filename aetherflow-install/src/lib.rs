@@ -377,6 +377,58 @@ fn install_icons(icons_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Port the app listens on by default (`aetherflow/src/config.rs`).
+pub const DEFAULT_PORT: u16 = 24801;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Firewall {
+    Ufw,
+    Firewalld,
+}
+
+/// Firewalls that systemd reports as active. Needs no privileges. A
+/// missing `systemctl` or unit counts as inactive.
+pub fn active_firewalls() -> Vec<Firewall> {
+    let active = |unit: &str| {
+        std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", unit])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let mut found = Vec::new();
+    if active("ufw") {
+        found.push(Firewall::Ufw);
+    }
+    if active("firewalld") {
+        found.push(Firewall::Firewalld);
+    }
+    found
+}
+
+/// What to tell a host about its firewall. A client dials out and needs
+/// nothing. The installer only prints this: opening a port needs root and
+/// this installer never opens one.
+pub fn firewall_hint(role: RoleChoice, active: &[Firewall], port: u16) -> Option<String> {
+    if role != RoleChoice::Host || active.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "A firewall is active. A host listens on port {port}, and a firewall that drops it makes the other computer hang while connecting. Run this yourself, replacing <client-ip> with the other computer's address:"
+    )];
+    for firewall in active {
+        lines.push(match firewall {
+            Firewall::Ufw => format!(
+                "  sudo ufw allow from <client-ip> to any port {port} proto tcp"
+            ),
+            Firewall::Firewalld => format!(
+                "  sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=<client-ip> port port={port} protocol=tcp accept' && sudo firewall-cmd --reload"
+            ),
+        });
+    }
+    Some(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +646,24 @@ mod tests {
         );
         assert!(fs::read_to_string(&path).unwrap().contains("\"Linux\""));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_with_ufw_is_told_the_command() {
+        let hint = firewall_hint(RoleChoice::Host, &[Firewall::Ufw], 24801).unwrap();
+        assert!(hint.contains("sudo ufw allow from <client-ip> to any port 24801 proto tcp"));
+    }
+
+    #[test]
+    fn host_with_firewalld_is_told_the_command() {
+        let hint = firewall_hint(RoleChoice::Host, &[Firewall::Firewalld], 24801).unwrap();
+        assert!(hint.contains("firewall-cmd"));
+        assert!(hint.contains("port=24801"));
+    }
+
+    #[test]
+    fn client_or_no_firewall_gets_no_hint() {
+        assert!(firewall_hint(RoleChoice::Client, &[Firewall::Ufw], 24801).is_none());
+        assert!(firewall_hint(RoleChoice::Host, &[], 24801).is_none());
     }
 }

@@ -5,8 +5,9 @@
 //! this machine's hostname.
 
 use aetherflow_install::{
-    decide, desktop_name, detect, hostname, install_hyprland, install_kde, role_name,
-    set_screen_name, Decision, DesktopEnv, InstallLayout, RoleChoice, ScreenName,
+    active_firewalls, decide, desktop_name, detect, firewall_hint, hostname, install_hyprland,
+    install_kde, role_name,
+    set_screen_name, Decision, DesktopEnv, InstallLayout, RoleChoice, ScreenName, DEFAULT_PORT,
 };
 use anyhow::{bail, Result};
 use clap::Parser;
@@ -63,6 +64,9 @@ fn main() -> Result<()> {
                 desktop_name(desktop),
                 role_name(role)
             );
+            if let Some(hint) = firewall_hint(role, &active_firewalls(), DEFAULT_PORT) {
+                println!("{hint}\n");
+            }
             if !args.apply {
                 println!("Dry run. Nothing copied. Pass --apply to install the {driver} driver.");
                 println!("This does not start AetherFlow and does not open a port.");
