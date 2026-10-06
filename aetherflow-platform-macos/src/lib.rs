@@ -867,6 +867,10 @@ mod capture {
         /// show when nothing was hidden, or the count goes negative and
         /// the next hide does nothing — the pointer on both screens.
         cursor_hidden: u32,
+        /// Do not enter again until this instant. Set when a hide does not
+        /// stick — the screenshot UI is showing its own cursor, and a
+        /// retry every event warps the pointer back and forth.
+        block_enter_until: Option<std::time::Instant>,
     }
 
     impl Default for CaptureState {
@@ -885,6 +889,7 @@ mod capture {
                 restore_echo: None,
                 mod_down: 0,
                 cursor_hidden: 0,
+                block_enter_until: None,
             }
         }
     }
@@ -928,6 +933,103 @@ mod capture {
             warn!("CGDisplayHideCursor failed rc={rc}");
         }
         rc == 0
+    }
+
+    /// The macOS screenshot selection UI (`screencaptureui`) shows its own
+    /// cursor and moves the pointer. Capturing then looks like a cross,
+    /// the hide does not stick, and the return lands in the entry band,
+    /// so the pointer bounces. Do not capture while that UI is on screen.
+    fn screenshot_ui_open() -> bool {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        if let Ok(guard) = CACHE.lock() {
+            if let Some((at, open)) = *guard {
+                if at.elapsed() < Duration::from_millis(200) {
+                    return open;
+                }
+            }
+        }
+        let open = screenshot_ui_open_now();
+        if let Ok(mut guard) = CACHE.lock() {
+            let changed = guard.map(|(_, was)| was) != Some(open);
+            *guard = Some((Instant::now(), open));
+            if changed && open {
+                info!("screenshot UI is up, not capturing");
+            }
+        }
+        open
+    }
+
+    fn screenshot_ui_open_now() -> bool {
+        #[repr(C)]
+        struct CfRange {
+            location: isize,
+            length: isize,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *const std::ffi::c_void;
+            static kCGWindowOwnerName: *const std::ffi::c_void;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFArrayGetCount(array: *const std::ffi::c_void) -> isize;
+            fn CFArrayGetValueAtIndex(
+                array: *const std::ffi::c_void,
+                idx: isize,
+            ) -> *const std::ffi::c_void;
+            fn CFDictionaryGetValue(
+                dict: *const std::ffi::c_void,
+                key: *const std::ffi::c_void,
+            ) -> *const std::ffi::c_void;
+            fn CFStringCreateWithCString(
+                alloc: *const std::ffi::c_void,
+                cstr: *const std::ffi::c_char,
+                encoding: u32,
+            ) -> *const std::ffi::c_void;
+            fn CFStringFind(
+                string: *const std::ffi::c_void,
+                to_find: *const std::ffi::c_void,
+                options: u32,
+            ) -> CfRange;
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        const ON_SCREEN_ONLY: u32 = 1; // kCGWindowListOptionOnScreenOnly
+        const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+        const CASE_INSENSITIVE: u32 = 1; // kCFCompareCaseInsensitive
+        const NOT_FOUND: isize = -1; // kCFNotFound
+        unsafe {
+            let windows = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY, 0);
+            if windows.is_null() {
+                return false;
+            }
+            let needle = CFStringCreateWithCString(std::ptr::null(), c"screencaptureui".as_ptr(), UTF8);
+            if needle.is_null() {
+                CFRelease(windows);
+                return false;
+            }
+            let mut found = false;
+            let count = CFArrayGetCount(windows);
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(windows, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let owner = CFDictionaryGetValue(dict, kCGWindowOwnerName);
+                if owner.is_null() {
+                    continue;
+                }
+                let range = CFStringFind(owner, needle, CASE_INSENSITIVE);
+                if range.location != NOT_FOUND {
+                    found = true;
+                    break;
+                }
+            }
+            CFRelease(needle);
+            CFRelease(windows);
+            found
+        }
     }
 
     /// Hides the cursor, then warps it to a specific point. Returns how
@@ -1169,10 +1271,11 @@ mod capture {
         }
     }
 
-    /// Where the cursor should reappear on Leave: just inside the edge
-    /// that was crossed, at the along-edge point where the hand crossed.
-    /// Landing on `vx`/`vy` is the skip — the one delta that crossed back
-    /// has already jumped hundreds of pixels into the screen.
+    /// Where the cursor should reappear on Leave: outside the 5px entry
+    /// band, at the along-edge point where the hand crossed. An inset of
+    /// 2px lands inside that band (the live screen restored at x=1918 on
+    /// a 1920-wide display) and the next event is a new cross. That is
+    /// the screenshot bounce. `RELEASE_INSET` is already outside the band.
     fn reentry_point(
         screen: &ScreenGeometry,
         edge: aetherflow_platform::Edge,
@@ -1182,7 +1285,7 @@ mod capture {
         dy: f64,
     ) -> CGPoint {
         use aetherflow_platform::Edge;
-        let inset = 2.0;
+        let inset = RELEASE_INSET;
         let left = screen.x as f64;
         let top = screen.y as f64;
         let right = left + screen.width as f64;
@@ -1620,7 +1723,16 @@ mod capture {
                         let cooling_down = cap_state
                             .left_at
                             .map(|t| t.elapsed() < std::time::Duration::from_millis(120))
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || cap_state
+                                .block_enter_until
+                                .is_some_and(|t| std::time::Instant::now() < t);
+                        // Screenshot selection shows its own cursor. Entering
+                        // then is the bounce. Do not warp, and do not swallow
+                        // the event — the selection still needs it.
+                        if near_edge && crossed_configured_edge && screenshot_ui_open() {
+                            return false;
+                        }
                         if !cooling_down
                             && near_edge
                             && crossed_configured_edge
@@ -1644,6 +1756,23 @@ mod capture {
                                     return true;
                                 }
                             };
+                            // The hide call succeeded and the cursor is still
+                            // drawn. The screenshot UI (or another app) owns
+                            // it. Undo the warp and do not send Enter.
+                            if cursor_visible() {
+                                info!("cursor stayed visible, not capturing");
+                                cap_state.block_enter_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(1500),
+                                );
+                                cap_state.restore_echo =
+                                    Some((loc.x - center.x, loc.y - center.y));
+                                cap_state.left_at = Some(std::time::Instant::now());
+                                if let Err(e) = restore_cursor(hides, loc) {
+                                    warn!("failed to undo capture warp: {e}");
+                                }
+                                return false;
+                            }
 
                             cap_state.entered = true;
                             cap_state.cursor_hidden = hides;
@@ -1911,6 +2040,17 @@ mod capture {
                 let p = release_point(&s, edge, 5_000);
                 assert!(pulled_back_onto_host(&s, edge, p.x, p.y), "{edge:?}");
             }
+        }
+
+        #[test]
+        fn reentry_lands_outside_the_entry_band() {
+            // The entry band is 5px. A 2px inset put the cursor back in it
+            // and the next event crossed again.
+            let s = screen();
+            let p = reentry_point(&s, Edge::Right, 1_000.0, 250.0, -10.0, 0.0);
+            assert!(p.x < s.width as f64 - 5.0, "x={} is inside the entry band", p.x);
+            let p = reentry_point(&s, Edge::Left, 0.0, 250.0, 10.0, 0.0);
+            assert!(p.x > 5.0, "x={} is inside the entry band", p.x);
         }
 
         #[test]
