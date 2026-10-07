@@ -618,16 +618,26 @@ pub fn build_session_role(
 }
 
 #[cfg(target_os = "linux")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
-    use aetherflow_platform_wayland::WaylandClipboard;
+pub fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
+    use aetherflow_platform_wayland::{WaylandClipboard, WaylandInjector};
     if !enabled {
         return Ok(None);
     }
-    Ok(Some(Arc::new(WaylandClipboard::new())))
+    // mutter (GNOME) has neither data-control protocol, so the Wayland
+    // clipboard cannot start there. Its clipboard is the portal's.
+    let has_data_control = WaylandInjector::connect()
+        .map(|probe| probe.protocols.data_control)
+        .unwrap_or(true);
+    if has_data_control {
+        return Ok(Some(Arc::new(WaylandClipboard::new())));
+    }
+    tracing::info!("compositor has no data-control protocol; using the Clipboard portal");
+    let token_path = data_dir().ok().map(|dir| dir.join("portal_clipboard.token"));
+    Ok(Some(Arc::new(aetherflow_platform_portal::PortalClipboard::new(token_path))))
 }
 
 #[cfg(target_os = "macos")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
+pub fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
     use aetherflow_platform_macos::MacOSClipboard;
     if !enabled {
         return Ok(None);
@@ -636,7 +646,7 @@ fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::
 }
 
 #[cfg(target_os = "windows")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
+pub fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
     use aetherflow_platform_windows::WindowsClipboard;
     if !enabled {
         return Ok(None);
@@ -645,7 +655,7 @@ fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
+pub fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
     if !enabled {
         return Ok(None);
     }

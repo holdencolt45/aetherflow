@@ -15,6 +15,9 @@
 //! lever for that; there is no guarantee it is honored on every
 //! implementation, unlike the Wayland driver's direct compositor warp.
 
+mod clipboard;
+pub use clipboard::PortalClipboard;
+
 use aetherflow_platform::{
     CaptureEvent, Edge, EventStream, InputCapture, KeyState, MouseButton, MouseButtonState,
 };

@@ -11,8 +11,9 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-ashpd = { version = "0.13", default-features = false, features = ["input_capture", "tokio"] }
+ashpd = { version = "0.13", default-features = false, features = ["input_capture", "remote_desktop", "screencast", "clipboard", "tokio"] }
 reis = { version = "0.7", features = ["tokio"] }
+libc = "0.2"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
@@ -20,3 +21,7 @@ tracing-subscriber = { workspace = true }
 [[example]]
 name = "capture_probe"
 path = "examples/capture_probe.rs"
+
+[[example]]
+name = "clipboard_probe"
+path = "examples/clipboard_probe.rs"

@@ -124,6 +124,7 @@ extern "C" {
     fn aether_wayland_has_virtual_keyboard(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_layer_shell(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_pointer_constraints(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_data_control(ctx: *const CtxOpaque) -> bool;
 
     // Multi-monitor query: real compositor-reported layout via
     // wl_output + zxdg_output_v1 (see AetherMonitorInfo below), captured
@@ -489,6 +490,8 @@ pub struct AvailableProtocols {
     pub virtual_keyboard: bool,
     pub layer_shell: bool,
     pub pointer_constraints: bool,
+    /// Either data-control protocol, which is what `WaylandClipboard` needs.
+    pub data_control: bool,
 }
 
 impl WaylandInjector {
@@ -508,6 +511,7 @@ impl WaylandInjector {
                 virtual_keyboard: aether_wayland_has_virtual_keyboard(ctx),
                 layer_shell: aether_wayland_has_layer_shell(ctx),
                 pointer_constraints: aether_wayland_has_pointer_constraints(ctx),
+                data_control: aether_wayland_has_data_control(ctx),
             }
         };
 
@@ -1846,75 +1850,6 @@ impl WaylandClipboard {
     }
 }
 
-/// Incoming file payload: u16be name length, UTF-8 basename, then bytes.
-/// Stage it under ~/Downloads and hand the compositor a local file URI so
-/// paste into a folder copies the file instead of a path string.
-fn stage_incoming_file(data: &[u8]) -> Result<String> {
-    if data.len() < 2 {
-        anyhow::bail!("short file clipboard payload");
-    }
-    let n = u16::from_be_bytes([data[0], data[1]]) as usize;
-    if n == 0 || data.len() < 2 + n {
-        anyhow::bail!("truncated file clipboard name");
-    }
-    let name = std::str::from_utf8(&data[2..2 + n])?;
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        anyhow::bail!("unsafe clipboard file name");
-    }
-    let bytes = &data[2 + n..];
-    if bytes.len() > 32 * 1024 * 1024 {
-        anyhow::bail!("clipboard file exceeds 32MB");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = std::path::PathBuf::from(home).join("Downloads");
-    std::fs::create_dir_all(&dir)?;
-    let dest = unique_download(&dir, name);
-    std::fs::write(&dest, bytes)?;
-    tracing::info!("clipboard file received: {}", dest.display());
-    Ok(path_to_file_uri(&dest))
-}
-
-fn unique_download(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
-    let path = std::path::Path::new(name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = path.extension().and_then(|s| s.to_str());
-    for i in 2..100 {
-        let next = match ext {
-            Some(ext) => format!("{stem} ({i}).{ext}"),
-            None => format!("{stem} ({i})"),
-        };
-        let candidate = dir.join(&next);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
-}
-
-fn path_to_file_uri(path: &std::path::Path) -> String {
-    let mut uri = String::from("file://");
-    for b in path.to_string_lossy().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                uri.push(b as char);
-            }
-            _ => uri.push_str(&format!("%{b:02X}")),
-        }
-    }
-    uri.push_str("\r\n");
-    uri
-}
-
 impl Drop for WaylandClipboard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
@@ -1961,7 +1896,7 @@ impl Clipboard for WaylandClipboard {
 
     async fn write(&self, mime: &str, data: &[u8]) -> Result<()> {
         let (mime, owned) = if mime == "application/x-aetherflow-file" {
-            let uri = stage_incoming_file(data)?;
+            let uri = aetherflow_platform::clip_file::stage_incoming_file(data)?;
             ("text/uri-list".to_string(), uri.into_bytes())
         } else {
             (mime.to_string(), data.to_vec())

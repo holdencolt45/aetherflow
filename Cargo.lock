@@ -149,6 +149,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "futures",
+ "libc",
  "reis",
  "tokio",
  "tokio-stream",

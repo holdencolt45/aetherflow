@@ -1,3 +1,4 @@
+use aetherflow::build_clipboard;
 use aetherflow_core::{fingerprint_of, AetherClient, AetherServer, CertManager, PairManager};
 use aetherflow_platform::Edge;
 use aetherflow_proto::v1::{envelope::Msg, Envelope, Hello};
@@ -170,52 +171,6 @@ impl From<Role> for aetherflow::MachineRole {
             Role::Client => Self::Client,
         }
     }
-}
-
-/// Builds the platform-appropriate `Clipboard` driver, or `None` if
-/// clipboard sync was disabled via `--clipboard=false`. Same
-/// clear-error-over-silent-no-op policy as `build_session_role`.
-#[cfg(target_os = "linux")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
-    use aetherflow_platform_wayland::WaylandClipboard;
-
-    if !enabled {
-        return Ok(None);
-    }
-    Ok(Some(Arc::new(WaylandClipboard::new())))
-}
-
-/// macOS: `pbcopy`/`pbpaste`-backed, plain-text only.
-#[cfg(target_os = "macos")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
-    use aetherflow_platform_macos::MacOSClipboard;
-
-    if !enabled {
-        return Ok(None);
-    }
-    Ok(Some(Arc::new(MacOSClipboard::new())))
-}
-
-/// Windows: Win32 clipboard (stub for now).
-#[cfg(target_os = "windows")]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
-    use aetherflow_platform_windows::WindowsClipboard;
-
-    if !enabled {
-        return Ok(None);
-    }
-    Ok(Some(Arc::new(WindowsClipboard::new())))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn build_clipboard(enabled: bool) -> Result<Option<Arc<dyn aetherflow_platform::Clipboard>>> {
-    if !enabled {
-        return Ok(None);
-    }
-    anyhow::bail!(
-        "no platform clipboard driver wired up for this OS yet -- pass --clipboard=false \
-         to run without clipboard sync."
-    )
 }
 
 #[tokio::main]
