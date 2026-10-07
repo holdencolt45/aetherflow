@@ -1,9 +1,9 @@
 //! First slice of the installer.
 //!
 //! Detect the desktop. Install the Hyprland driver only on Hyprland.
-//! On KDE Plasma, install the uinput client driver only when the user
-//! said this computer is the client. KDE cannot be the host. On GNOME
-//! and COSMIC, stop. Do not install the Hyprland driver and hope.
+//! On KDE Plasma, install the uinput driver for either role. On GNOME,
+//! install the portal driver for either role. On COSMIC, stop. Do not
+//! install the Hyprland driver and hope.
 
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -160,9 +160,10 @@ pub fn decide(detected: Detected, role: RoleChoice) -> Decision {
             driver: "kde-uinput",
             role,
         },
-        Detected::One(Desktop::Gnome) => Decision::Refuse {
-            detected,
-            reason: "GNOME has not been tested. Its pieces exist -- the InputCapture portal host and the /dev/uinput client -- but have never run on GNOME. The Hyprland driver was not installed.".into(),
+        Detected::One(Desktop::Gnome) => Decision::Install {
+            desktop: Desktop::Gnome,
+            driver: "gnome-portal",
+            role,
         },
         Detected::One(Desktop::Cosmic) => Decision::Refuse {
             detected,
@@ -274,6 +275,14 @@ pub fn install_hyprland(
 /// then). Does not start a process and does not open a port.
 pub fn install_kde(from: &Path, layout: &InstallLayout, role: RoleChoice) -> Result<()> {
     install_release(from, layout, Desktop::KdePlasma, "kde-uinput", role)
+}
+
+/// Copy the same release binaries, and record that this machine uses the
+/// portals: InputCapture to capture as a host, and the Clipboard portal
+/// in either role. A GNOME client still injects through /dev/uinput (see
+/// `uinput_hint`). Does not start a process and does not open a port.
+pub fn install_gnome(from: &Path, layout: &InstallLayout, role: RoleChoice) -> Result<()> {
+    install_release(from, layout, Desktop::Gnome, "gnome-portal", role)
 }
 
 fn install_release(
@@ -429,6 +438,44 @@ pub fn firewall_hint(role: RoleChoice, active: &[Firewall], port: u16) -> Option
     Some(lines.join("\n"))
 }
 
+/// The udev rule that lets the user at the local seat open /dev/uinput.
+pub const UINPUT_RULE: &str = include_str!("../../packaging/linux/70-aetherflow-uinput.rules");
+
+/// Where the rule goes. It must sort before 73-seat-late.rules.
+pub const UINPUT_RULE_PATH: &str = "/etc/udev/rules.d/70-aetherflow-uinput.rules";
+
+/// Whether this desktop and role inject through /dev/uinput. KDE does as a
+/// client, and as a host for the click that focuses its edge strip. GNOME
+/// does as a client only; its host captures through the portal.
+pub fn uses_uinput(desktop: Desktop, role: RoleChoice) -> bool {
+    match desktop {
+        Desktop::KdePlasma => true,
+        Desktop::Gnome => role == RoleChoice::Client,
+        Desktop::Hyprland | Desktop::Cosmic => false,
+    }
+}
+
+/// Whether this user can open /dev/uinput for writing right now.
+pub fn can_open_uinput() -> bool {
+    fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+}
+
+/// What to tell a machine that needs /dev/uinput and cannot open it. The
+/// installer only prints this: writing a udev rule needs root and this
+/// installer never asks for it.
+pub fn uinput_hint(desktop: Desktop, role: RoleChoice, can_open: bool) -> Option<String> {
+    if !uses_uinput(desktop, role) || can_open {
+        return None;
+    }
+    let rule = UINPUT_RULE
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .unwrap_or_default();
+    Some(format!(
+        "This user cannot open /dev/uinput, which this desktop needs to move the pointer and type. Without it the session fails to start. Run this yourself:\n  echo '{rule}' | sudo tee {UINPUT_RULE_PATH}\n  sudo udevadm control --reload && sudo udevadm trigger /dev/uinput"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,13 +614,44 @@ mod tests {
                 }
             );
         }
-        for name in ["GNOME", "COSMIC"] {
-            let decision = decide(detect(&env_named(name)), RoleChoice::Client);
-            assert!(
-                matches!(decision, Decision::Refuse { .. }),
-                "{name} client must not install"
-            );
+        let decision = decide(detect(&env_named("COSMIC")), RoleChoice::Client);
+        assert!(
+            matches!(decision, Decision::Refuse { .. }),
+            "COSMIC client must not install"
+        );
+    }
+
+    #[test]
+    fn gnome_gets_the_portal_driver_as_client_and_as_host() {
+        for name in ["GNOME", "ubuntu:GNOME"] {
+            for role in [RoleChoice::Client, RoleChoice::Host] {
+                assert_eq!(
+                    decide(detect(&env_named(name)), role),
+                    Decision::Install {
+                        desktop: Desktop::Gnome,
+                        driver: "gnome-portal",
+                        role,
+                    }
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_uinput_desktop_that_cannot_open_it_is_told_the_rule() {
+        let hint = uinput_hint(Desktop::Gnome, RoleChoice::Client, false).unwrap();
+        assert!(hint.contains("TAG+=\"uaccess\""));
+        assert!(hint.contains("/etc/udev/rules.d/70-aetherflow-uinput.rules"));
+        assert!(hint.contains("udevadm trigger"));
+        assert!(uinput_hint(Desktop::KdePlasma, RoleChoice::Host, false).is_some());
+    }
+
+    #[test]
+    fn no_uinput_hint_when_it_opens_or_is_not_used() {
+        assert!(uinput_hint(Desktop::Gnome, RoleChoice::Client, true).is_none());
+        // A GNOME host captures through the portal and injects nothing.
+        assert!(uinput_hint(Desktop::Gnome, RoleChoice::Host, false).is_none());
+        assert!(uinput_hint(Desktop::Hyprland, RoleChoice::Client, false).is_none());
     }
 
     #[test]

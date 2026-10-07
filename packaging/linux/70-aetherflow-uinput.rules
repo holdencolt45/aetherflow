@@ -1,0 +1,5 @@
+# Lets the user at the local seat open /dev/uinput, which AetherFlow uses to
+# inject the pointer and keyboard on desktops with no compositor protocol for
+# it (KDE Plasma, GNOME). The number matters: uaccess is applied by
+# 73-seat-late.rules, so this file must sort before it.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

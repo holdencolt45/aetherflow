@@ -14,7 +14,7 @@ install -Dm644 packaging/linux/aetherflow-gui.desktop ~/.local/share/application
 
 Do not run it as a systemd system service. A system service has no desktop session, so it cannot see the pointer.
 
-The installer detects the desktop. On Hyprland it copies the current driver. On KDE Plasma it copies the uinput driver for either role. KDE can be the host or the client. On GNOME and COSMIC it stops and installs nothing. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan. It does not start AetherFlow and does not open a port.
+The installer detects the desktop. On Hyprland it copies the current driver. On KDE Plasma it copies the uinput driver for either role. KDE can be the host or the client. On GNOME it copies the portal driver for either role. On COSMIC it stops and installs nothing. If this desktop needs `/dev/uinput` and this user cannot open it, it prints the udev rule to add. Pass `--role host` or `--role client`. That choice is not inferred. Without `--apply` it only prints the plan. It does not start AetherFlow and does not open a port.
 
 ```sh
 cargo build -p aetherflow-install
@@ -42,7 +42,7 @@ Desktops in scope:
 
 - **Hyprland.** Current driver: virtual pointer and keyboard, plus a layer-shell edge strip. A screen disappearing must not abort the session (`wl_registry.global_remove` is required).
 - **KDE Plasma.** KWin does not offer those wlroots protocols. As a client it injects with `/dev/uinput` (`aetherflow-platform-uinput`): an absolute pointer that is placed on the entry edge, pushed back to return, with Caps Lock synced. As a host it captures with a layer-shell edge strip and a pointer lock, and uses a uinput click to give the strip keyboard focus, because KWin grants the lock only to the focused surface.
-- **GNOME.** No wlroots virtual pointer or layer shell. The driver is the Remote Desktop and Input Capture portals, not the Hyprland protocols.
+- **GNOME.** No wlroots virtual pointer, layer shell or data control. As a host it captures with the Input Capture portal. Its clipboard is the Clipboard portal, on a Remote Desktop portal session. As a client it still injects with `/dev/uinput`; moving that to the Remote Desktop session is not done.
 - **COSMIC.** Has layer shell. Does not speak the wlroots virtual-pointer protocol, and its portal does not implement Input Capture or Remote Desktop. It needs its own compositor protocols, or uinput for injection. Do not install the Hyprland driver and hope.
 
 macOS and Windows stay first-class hosts and clients. The Linux installer does not assume this machine is Hyprland, and it does not assume the other computer is a Mac.
