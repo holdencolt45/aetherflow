@@ -64,7 +64,13 @@ impl SessionRole {
         match self {
             SessionRole::Client { injector } => {
                 let ok = injector.set_keyboard_layout(layout);
-                info!(layout, ok, "applied host keyboard layout");
+                if ok {
+                    info!(layout, "applied host keyboard layout");
+                } else {
+                    // Not an error on a uinput client: it has no keymap of
+                    // its own, so keys follow this machine's layout.
+                    info!(layout, "host keyboard layout not applied: this injector types with the local keymap, or the layout did not compile");
+                }
                 ok
             }
             SessionRole::Host { .. } => false,

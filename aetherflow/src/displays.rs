@@ -54,7 +54,8 @@ pub fn from_wire(displays: &[WireDisplay]) -> Vec<Display> {
 }
 
 /// This machine's displays, or empty when they cannot be read. Runs
-/// `hyprctl` or `kscreen-doctor` on Linux, so call it off the UI thread.
+/// `hyprctl` or `kscreen-doctor` on Linux, and asks the compositor itself
+/// when neither is there (GNOME), so call it off the UI thread.
 pub fn detect() -> Vec<Display> {
     #[cfg(target_os = "macos")]
     {
@@ -72,8 +73,32 @@ pub fn detect() -> Vec<Display> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        hyprctl_displays().or_else(kscreen_displays).unwrap_or_default()
+        hyprctl_displays()
+            .or_else(kscreen_displays)
+            .or_else(wayland_displays)
+            .unwrap_or_default()
     }
+}
+
+/// The compositor's own outputs (wl_output + xdg-output), which every
+/// Wayland desktop has. The sizes are already logical.
+#[cfg(target_os = "linux")]
+fn wayland_displays() -> Option<Vec<Display>> {
+    let displays: Vec<Display> = aetherflow_platform_wayland::wayland_debug_get_monitors()
+        .into_iter()
+        .map(|(_id, name, x, y, w, h, primary)| Display { name, x, y, w, h, primary })
+        .filter(|d| d.w > 0 && d.h > 0)
+        .collect();
+    if displays.is_empty() {
+        None
+    } else {
+        Some(displays)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn wayland_displays() -> Option<Vec<Display>> {
+    None
 }
 
 /// Mode sizes are physical pixels while positions are logical, so a
