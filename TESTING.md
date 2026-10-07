@@ -64,16 +64,23 @@ something; if an item is done, move it into the table above.
 - **uinput client position goes stale** if this machine's own mouse moves
   mid-session, until the next crossing.
 - **GNOME, what is left.** The installer now installs on GNOME (driver
-  `gnome-portal`) and was run with `--role client --apply` on Fedora 44;
-  the installed window and its background service have not been started
-  there, only the command-line `serve` and `connect`. A GNOME client still
+  `gnome-portal`) and was run with `--role client --apply` on Fedora 44.
+  The installed window and its background service (systemd user unit)
+  were then run there as a client of the KDE host on 2026-10-06: the
+  service connected at start with no portal dialog, the pointer crossed
+  and returned, text went both ways and a file copied on the host arrived,
+  with no warnings beyond the missing tray. GNOME has no status-notifier
+  tray, so the service has no icon and the app menu is the only way to the
+  window. A GNOME host has only been run from the command line. A GNOME client still
   injects through `/dev/uinput`; the RemoteDesktop portal session the
   clipboard already opens could inject instead and remove the udev rule.
   GNOME's InputCapture portal is version 1, so the host cannot carry the
   clipboard on its capture session and opens a second one. A GNOME client
   logs `applied host keyboard layout layout="us" ok=false` on connect; not
   looked into. A KDE host showed no displays for the GNOME client
-  (`peer_displays` empty in `status.json`); not looked into.
+  (`peer_displays` empty in its `status.json`), from the command line and
+  from the service, while the GNOME client did show the host's two; not
+  looked into.
 - **COSMIC** needs its own driver.
 - **The command-line `connect` does not retry.** It exits when the host
   goes away, and a host stops listening for about a second after a peer
