@@ -2305,10 +2305,79 @@ fn clipboard_tool() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Runs `clipboard-tool` and kills it if it outlives `timeout`. The tool
+/// reads the copied file, and macOS blocks that read inside `open()` while a
+/// privacy prompt (Downloads, Documents, Desktop) is waiting for a click. An
+/// unbounded wait froze the whole clipboard watcher behind one stuck child.
+#[cfg(target_os = "macos")]
+fn run_tool(
+    mut cmd: std::process::Command,
+    stdin_data: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::{Read, Write};
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(if stdin_data.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        });
+    let mut child = cmd.spawn()?;
+    // Drain the pipes on their own threads so a large payload cannot fill
+    // the pipe buffer and deadlock against the wait below.
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    if let Some(data) = stdin_data {
+        let mut stdin = child.stdin.take().unwrap();
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "clipboard-tool did not finish within {}s and was killed (a macOS privacy prompt may be waiting for approval)",
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+const TOOL_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const TOOL_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(target_os = "macos")]
 fn pasteboard_info() -> Option<(i64, String)> {
     let tool = clipboard_tool()?;
-    let output = std::process::Command::new(tool).arg("info").output().ok()?;
+    let mut cmd = std::process::Command::new(tool);
+    cmd.arg("info");
+    let output = run_tool(cmd, None, TOOL_INFO_TIMEOUT).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2322,7 +2391,9 @@ fn pasteboard_info() -> Option<(i64, String)> {
 #[cfg(target_os = "macos")]
 fn pasteboard_read(mime: &str) -> Result<Vec<u8>> {
     if let Some(tool) = clipboard_tool() {
-        let output = std::process::Command::new(tool).args(["read", mime]).output()?;
+        let mut cmd = std::process::Command::new(tool);
+        cmd.args(["read", mime]);
+        let output = run_tool(cmd, None, TOOL_TRANSFER_TIMEOUT)?;
         if output.status.success() {
             return Ok(output.stdout);
         }
@@ -2336,16 +2407,12 @@ fn pasteboard_read(mime: &str) -> Result<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 fn pasteboard_write(mime: &str, data: &[u8]) -> Result<()> {
-    use std::io::Write;
     if let Some(tool) = clipboard_tool() {
-        let mut child = std::process::Command::new(tool)
-            .args(["write", mime])
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        child.stdin.take().unwrap().write_all(data)?;
-        let status = child.wait()?;
-        if !status.success() {
-            anyhow::bail!("clipboard-tool write {mime} exited with {status:?}");
+        let mut cmd = std::process::Command::new(tool);
+        cmd.args(["write", mime]);
+        let output = run_tool(cmd, Some(data), TOOL_TRANSFER_TIMEOUT)?;
+        if !output.status.success() {
+            anyhow::bail!("clipboard-tool write {mime} exited with {:?}", output.status);
         }
         return Ok(());
     }
