@@ -22,6 +22,7 @@ use anyhow::Result;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -538,6 +539,43 @@ struct ClipboardSyncState {
     /// can serve: the offer is `application/x-aetherflow-file`, the desktop
     /// still has a path. The peer's request must be answered from this cache.
     offered: Mutex<Option<(String, Vec<u8>)>>,
+    /// Hash of the peer offer we are currently waiting on, so a transfer
+    /// that never completes can be forgotten (see `arm_transfer_watchdog`).
+    pending_hash: Mutex<Option<Vec<u8>>>,
+    /// Bumped on every request and every chunk; a watchdog only fires if
+    /// nothing has happened since it was armed.
+    transfer_gen: AtomicU64,
+}
+
+/// How long an incoming transfer may go without a request being answered or
+/// a chunk arriving before it is abandoned.
+const TRANSFER_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The offer's hash is recorded before its bytes arrive, so a transfer that
+/// stalls (the peer's clipboard read hung or failed) would otherwise make
+/// every later offer of the same content look like a duplicate. If nothing
+/// moves for `TRANSFER_STALL_TIMEOUT`, drop the pending request and forget
+/// the hash so the next offer is requested again.
+fn arm_transfer_watchdog(state: &Arc<ClipboardSyncState>) {
+    let generation = state.transfer_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(TRANSFER_STALL_TIMEOUT).await;
+        if state.transfer_gen.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if state.pending_request_mime.lock().unwrap().take().is_none() {
+            return;
+        }
+        state.recv_buffer.lock().unwrap().clear();
+        if let Some(hash) = state.pending_hash.lock().unwrap().take() {
+            let mut last_remote = state.last_remote_hash.lock().unwrap();
+            if last_remote.as_deref() == Some(hash.as_slice()) {
+                *last_remote = None;
+            }
+        }
+        warn!("clipboard transfer stalled; dropped it so the next offer is requested again");
+    });
 }
 
 impl Default for ClipboardSyncState {
@@ -548,6 +586,8 @@ impl Default for ClipboardSyncState {
             pending_request_mime: Mutex::new(None),
             recv_buffer: Mutex::new(Vec::new()),
             offered: Mutex::new(None),
+            pending_hash: Mutex::new(None),
+            transfer_gen: AtomicU64::new(0),
         }
     }
 }
@@ -797,7 +837,9 @@ async fn handle_clipboard_envelope(
             };
             debug!("clipboard offer: requesting mime={mime} hash={}", hex::encode(&hash));
             *state.pending_request_mime.lock().unwrap() = Some(mime.clone());
+            *state.pending_hash.lock().unwrap() = Some(hash.clone());
             state.recv_buffer.lock().unwrap().clear();
+            arm_transfer_watchdog(state);
             let _ = out.send(Envelope {
                 msg: Some(Msg::ClipRequest(ClipboardRequest { mime })),
             });
@@ -855,8 +897,11 @@ async fn handle_clipboard_envelope(
         Some(Msg::ClipChunk(ClipboardChunk { data, last, .. })) => {
             state.recv_buffer.lock().unwrap().extend_from_slice(&data);
             if !last {
+                arm_transfer_watchdog(state);
                 return;
             }
+            state.transfer_gen.fetch_add(1, Ordering::SeqCst);
+            state.pending_hash.lock().unwrap().take();
             let full = std::mem::take(&mut *state.recv_buffer.lock().unwrap());
             let mime = state
                 .pending_request_mime
