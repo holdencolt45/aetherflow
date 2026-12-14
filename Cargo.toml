@@ -6,6 +6,7 @@ members = [
     "aetherflow-platform",
     "aetherflow-platform-macos",
     "aetherflow-platform-uinput",
+    "aetherflow-platform-evdev",
     "aetherflow-platform-wayland",
     "aetherflow-platform-portal",
     "aetherflow-platform-windows",
@@ -38,6 +39,7 @@ aetherflow-core = { path = "aetherflow-core" }
 aetherflow-platform = { path = "aetherflow-platform" }
 aetherflow-platform-wayland = { path = "aetherflow-platform-wayland" }
 aetherflow-platform-uinput = { path = "aetherflow-platform-uinput" }
+aetherflow-platform-evdev = { path = "aetherflow-platform-evdev" }
 aetherflow-platform-portal = { path = "aetherflow-platform-portal" }
 aetherflow-platform-macos = { path = "aetherflow-platform-macos" }
 aetherflow-platform-windows = { path = "aetherflow-platform-windows" }

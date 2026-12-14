@@ -26,6 +26,7 @@ hex = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 aetherflow-platform-wayland = { workspace = true }
 aetherflow-platform-uinput = { workspace = true }
+aetherflow-platform-evdev = { workspace = true }
 aetherflow-platform-portal = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

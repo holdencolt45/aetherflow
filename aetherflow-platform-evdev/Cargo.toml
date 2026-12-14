@@ -1,0 +1,16 @@
+[package]
+name = "aetherflow-platform-evdev"
+version = "0.1.0"
+edition = "2021"
+description = "Linux keyboard support: detect keyboards, read a keyboard's own device nodes, and switch on its G-keys over HID++"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aetherflow-platform = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tracing = { workspace = true }
+evdev = "0.12"
+libc = "0.2"

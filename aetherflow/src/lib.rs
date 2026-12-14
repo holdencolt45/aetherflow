@@ -503,9 +503,10 @@ pub fn build_session_role(
     edge: Edge,
     flatten_mac_accel: bool,
     numpad: bool,
-    _keyboard_profile: &str,
+    keyboard_profile: &str,
 ) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
+    use aetherflow_platform::InputCapture;
 
     match role {
         MachineRole::Host => {
@@ -525,16 +526,22 @@ pub fn build_session_role(
                 && WaylandInjector::connect()
                     .map(|probe| probe.protocols.layer_shell && probe.protocols.pointer_constraints)
                     .unwrap_or(false);
-            if can_use_wayland_capture {
-                Ok(SessionRole::Host {
-                    capture: Arc::new(WaylandCapture::with_edge(edge)),
-                })
+            let capture: Arc<dyn InputCapture> = if can_use_wayland_capture {
+                Arc::new(WaylandCapture::with_edge(edge))
             } else {
                 tracing::info!("capturing via the freedesktop InputCapture portal");
-                Ok(SessionRole::Host {
-                    capture: Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge)),
-                })
-            }
+                Arc::new(aetherflow_platform_portal::PortalCapture::with_edge(edge))
+            };
+            // A keyboard whose profile says so is also read directly: media
+            // keys the desktop keeps for itself, and keys it never sees.
+            let profile = aetherflow_platform::keyboards::resolve(keyboard_profile, &detected_keyboards());
+            tracing::info!(setting = keyboard_profile, profile = %profile.id, "keyboard profile");
+            let capture: Arc<dyn InputCapture> = if profile.direct {
+                Arc::new(aetherflow_platform_evdev::DirectCapture::new(capture, profile.clone()))
+            } else {
+                capture
+            };
+            Ok(SessionRole::Host { capture })
         }
         MachineRole::Client => {
             let injector = WaylandInjector::connect()
@@ -699,10 +706,12 @@ mod tests {
 }
 
 /// The keyboards attached to this computer, for choosing a keyboard profile.
-/// Only macOS reports them today; elsewhere the list is empty.
+/// macOS and Linux report them; elsewhere the list is empty.
 pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
     #[cfg(target_os = "macos")]
     return aetherflow_platform_macos::detected_keyboards();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return aetherflow_platform_evdev::detected_keyboards();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Vec::new()
 }

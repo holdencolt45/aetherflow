@@ -45,3 +45,55 @@ acting on the Mac while control is on the other machine.
 
 Related work: Omarchy has Linux support for the regular, S and Mini MX Keys
 but leaves out the "for Mac" version (omacom/omarchy#8610).
+
+## Logitech G815 (clicky), on a Linux host
+
+Vendor `0x046d`, product `0xc33f`, USB. Probed on a KDE Plasma host
+(CachyOS) on 2026-09-30. The profile is `logitech-g815`; Auto picks it when
+the keyboard is connected.
+
+The keyboard is two USB interfaces. Interface 0 is the typing keys and goes
+through the desktop like any keyboard. Interface 1 carries the volume wheel
+and media keys, and the HID++ channel used for the G-keys. A profile marked
+`direct` makes the host read the media interface itself, only while it
+controls the other computer, and take the media keys so they do not also act
+on the host.
+
+| Key | Sends | Forwarded |
+|---|---|---|
+| Volume wheel | `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN` on interface 1 | yes, verified: 11 clicks on the KDE host raised a Hyprland client 40% to 95% and left the host's volume alone |
+| Mute | `KEY_MUTE`, same interface | forwarded (two presses logged); the client's state was not checked |
+| Play/pause | Consumer `0xCD` | yes, verified: the client's player responded |
+| Next, previous | the same interface's Consumer usages | no press was seen by the host, so untested |
+| G1 to G5 | its onboard profile types `1` to `5` | as those digits, the way the keyboard sends them; not reprogrammed |
+| M1 to M3, MR, Game Mode, backlight | handled by the keyboard | no |
+
+### Why the G-keys and lighting are left alone
+
+The keyboard can be made to send G1 to G5 as distinct keys (HID++ G-key
+software mode, feature `0x8010`, notifications with mask `0x01`..`0x10`), and
+the driver can forward them as F13 to F17 (`gkeys = 5` in the profile). That
+was built and verified on 2026-09-30. But while they are distinct the
+keyboard also types the digits, unless it is put in HID++ host mode
+(feature `0x8100`, mode 2), and host mode turns off the keyboard's stored
+lighting profile. Lighting is left to the keyboard, so the shipped profile
+has `gkeys = 0`. Set it to 5 to get F13 to F17 at the cost of the backlight
+going out while the client has control. If a service was stopped while in host
+mode the keyboard can stay there; set mode 1 (function 1 of feature `0x8100`
+with parameter 1), or unplug it.
+
+### Permissions
+
+A user cannot read a keyboard's device nodes by default. Install the udev
+rule once, as root, and unplug and replug or run the trigger:
+
+```
+sudo install -m644 packaging/linux/70-aetherflow-g815.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=input --subsystem-match=hidraw
+```
+
+The rule names this keyboard only: read access to a keyboard is read access
+to everything typed on it. Without it the service logs
+"no permission to read /dev/input/eventN" once and the keyboard works as
+before, minus the extra keys.
