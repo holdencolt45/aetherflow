@@ -16,8 +16,9 @@ use aetherflow_platform::{
 };
 use aetherflow_proto::v1::{
     envelope::Msg, ClipboardChunk, ClipboardOffer, ClipboardRequest, Enter, Envelope, Key, Leave,
-    ModifierState, MouseButton as PbMouseButton, MouseMove, Scroll,
+    ModifierState, MouseButton as PbMouseButton, MouseMove, Ping, Pong, Scroll,
 };
+use crate::liveness::{Liveness, PeerMessage, LIVENESS_TIMEOUT, PING_INTERVAL};
 use anyhow::Result;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use sha2::{Digest, Sha256};
@@ -144,12 +145,22 @@ where
                 Some(other) => format!("{other:?}").chars().take(40).collect(),
                 None => "empty".to_string(),
             };
-            info!("session writer: sending {kind}");
+            // A ping every second would bury the log. Keep those at debug.
+            let keepalive = matches!(env.msg, Some(Msg::Ping(_)) | Some(Msg::Pong(_)));
+            if keepalive {
+                debug!("session writer: sending {kind}");
+            } else {
+                info!("session writer: sending {kind}");
+            }
             if let Err(e) = sink.send(env).await {
                 warn!("session writer: send failed, stopping: {e}");
                 break;
             }
-            info!("session writer: sent {kind}");
+            if keepalive {
+                debug!("session writer: sent {kind}");
+            } else {
+                info!("session writer: sent {kind}");
+            }
         }
     });
 
@@ -227,9 +238,39 @@ where
     // file-sync bridge (if enabled), inline and in order -- there's only
     // one reader, so no extra synchronization needed beyond the shared
     // state each handler touches.
+    //
+    // Keepalive is in this loop so it covers every platform. The timeout
+    // starts only after the peer has sent a Ping or Pong (see liveness).
+    let mut liveness = Liveness::new();
+    let mut last_rx = std::time::Instant::now();
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let msg = tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = ping.tick() => {
+                liveness.silent_for = last_rx.elapsed();
+                if liveness.is_dead(LIVENESS_TIMEOUT) {
+                    warn!(
+                        silent_ms = liveness.silent_for.as_millis(),
+                        "peer stopped sending; ending session"
+                    );
+                    break;
+                }
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if out_tx
+                    .send(Envelope {
+                        msg: Some(Msg::Ping(Ping { ts })),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
             next = source.next() => match next {
                 Some(m) => m,
                 None => break,
@@ -242,6 +283,24 @@ where
                 break;
             }
         };
+
+        let kind = if matches!(&envelope.msg, Some(Msg::Ping(_)) | Some(Msg::Pong(_))) {
+            PeerMessage::Keepalive
+        } else {
+            PeerMessage::Other
+        };
+        liveness.on_message(kind);
+        last_rx = std::time::Instant::now();
+        if let Some(Msg::Ping(ping)) = &envelope.msg {
+            if out_tx
+                .send(Envelope {
+                    msg: Some(Msg::Pong(Pong { ts: ping.ts })),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
 
         if is_file_sync_envelope(&envelope.msg) {
             if let Some(to_engine) = &external_in {
@@ -258,7 +317,18 @@ where
             }
             _ => {
                 if let Some(injector) = &injector {
-                    handle_input_envelope(envelope, injector).await;
+                    if let Some(along_bp) = handle_input_envelope(envelope, injector).await {
+                        // The client could not take the pointer. Hand it back
+                        // so the host does not stay captured.
+                        if out_tx
+                            .send(Envelope {
+                                msg: Some(Msg::Leave(Leave { along_bp })),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                 } else if let (SessionRole::Host { capture }, Some(Msg::Leave(leave))) = (&role, &envelope.msg) {
                     // The client pushed back over its entry edge.
                     info!("client returned control (along_bp={})", leave.along_bp);
@@ -278,6 +348,11 @@ where
         }
     }
     if let SessionRole::Host { capture } = &role {
+        // Put the pointer back on this desktop before the capture surface
+        // goes away. release is a no-op when the pointer was not captured.
+        if let Err(e) = capture.release(5_000).await {
+            warn!("capture release on stream end failed: {e}");
+        }
         if let Err(e) = capture.stop().await {
             warn!("capture.stop() on stream end failed: {e}");
         }
@@ -382,7 +457,9 @@ async fn run_host_capture_loop(
 }
 
 /// Dispatches one incoming input-related envelope to the local injector.
-async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInject>) {
+/// `Some(along_bp)` means enter failed and the host should take the pointer
+/// back at that point along the edge.
+async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInject>) -> Option<i32> {
     match envelope.msg {
         Some(Msg::MouseMove(MouseMove { dx, dy })) => {
             if let Err(e) = injector.move_rel(dx, dy).await {
@@ -437,7 +514,8 @@ async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInjec
             // code. host_w/host_h let us scale motion so the cursor covers
             // the same fraction of each screen. Warp to the facing edge.
             if let Err(e) = injector.enter_at(x, y, host_w, host_h).await {
-                debug!("enter_at failed: {e}");
+                warn!("enter_at failed: {e}; returning control");
+                return Some(x);
             }
         }
         Some(Msg::Hello(_)) | Some(Msg::Ping(_)) | Some(Msg::Pong(_)) => {
@@ -448,6 +526,7 @@ async fn handle_input_envelope(envelope: Envelope, injector: &Arc<dyn InputInjec
             debug!("input dispatch: ignoring unhandled envelope: {other:?}");
         }
     }
+    None
 }
 
 fn pb_button_to_platform(button: u32) -> MouseButton {

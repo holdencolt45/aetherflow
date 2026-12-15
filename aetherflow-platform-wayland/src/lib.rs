@@ -1601,6 +1601,19 @@ mod capture {
                     }
                 }
 
+                // A release stored as the thread exits (the session ending
+                // while the pointer is still captured) has to land before
+                // the surface is destroyed, or the cursor stays on the strip.
+                let along_bp = release_request.swap(NO_RELEASE, Ordering::SeqCst);
+                if along_bp != NO_RELEASE {
+                    let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
+                    unsafe {
+                        set_shortcut_inhibit(ecs[configured_edge_id as usize], ctx, false);
+                        aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
+                    }
+                    info!(along_bp, "released pointer back to the local desktop");
+                }
+
                 // Cleanup.
                 for &ec in &ecs {
                     unsafe {
