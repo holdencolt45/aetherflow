@@ -243,6 +243,7 @@ async fn main() -> Result<()> {
                 1.0,
                 1.0,
                 false,
+                false,
             )?;
             let clip = build_clipboard(clipboard)?;
             let (external, _sync_task) = match &sync_dir {
@@ -289,6 +290,7 @@ async fn main() -> Result<()> {
                 aetherflow_platform::keyboards::AUTO,
                 1.0,
                 1.0,
+                false,
                 false,
             )?;
             let clip = build_clipboard(clipboard)?;

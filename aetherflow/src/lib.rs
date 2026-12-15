@@ -115,6 +115,9 @@ pub struct SessionConfig {
     pub scroll_scale: f64,
     /// Flip the corrected scroll direction on a Mac client.
     pub invert_scroll: bool,
+    /// Mac client only. When true, Ctrl is injected as Command and
+    /// Super/Win as Control. Default keeps Ctrl as Control.
+    pub ctrl_as_cmd: bool,
     pub sync_dir: Option<PathBuf>,
     /// When true, the injecting side locks NumLock so a number pad on
     /// the other computer types digits. Install default is true.
@@ -353,6 +356,7 @@ async fn run_configured(
         cfg.pointer_scale,
         cfg.scroll_scale,
         cfg.invert_scroll,
+        cfg.ctrl_as_cmd,
     )
     .map_err(setup)?;
     let clip = build_clipboard(cfg.clipboard).map_err(setup)?;
@@ -523,6 +527,7 @@ pub fn build_session_role(
     _pointer_scale: f64,
     _scroll_scale: f64,
     _invert_scroll: bool,
+    _ctrl_as_cmd: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
     use aetherflow_platform::InputCapture;
@@ -602,6 +607,7 @@ pub fn build_session_role(
     pointer_scale: f64,
     scroll_scale: f64,
     invert_scroll: bool,
+    ctrl_as_cmd: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
@@ -614,6 +620,7 @@ pub fn build_session_role(
                 pointer_scale,
                 scroll_scale,
                 invert_scroll,
+                ctrl_as_cmd,
             )),
         }),
     }
@@ -629,6 +636,7 @@ pub fn build_session_role(
     _pointer_scale: f64,
     _scroll_scale: f64,
     _invert_scroll: bool,
+    _ctrl_as_cmd: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
@@ -652,6 +660,7 @@ pub fn build_session_role(
     _pointer_scale: f64,
     _scroll_scale: f64,
     _invert_scroll: bool,
+    _ctrl_as_cmd: bool,
 ) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }

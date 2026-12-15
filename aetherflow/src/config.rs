@@ -38,6 +38,11 @@ pub struct GuiConfig {
     /// file omits it.
     #[serde(default)]
     pub invert_scroll: bool,
+    /// On a Mac client, swap Ctrl and Command. Off, Super/Win/Meta is
+    /// Command and Ctrl stays Control. On, Ctrl is injected as Command and
+    /// Super/Win is injected as Control. Missing from older files.
+    #[serde(default)]
+    pub ctrl_as_cmd: bool,
     /// Number pad. Missing file, and a file that omits the field, mean on.
     #[serde(default = "default_numpad")]
     pub numpad: bool,
@@ -107,6 +112,7 @@ impl Default for GuiConfig {
             pointer_scale: default_scale(),
             scroll_scale: default_scale(),
             invert_scroll: false,
+            ctrl_as_cmd: false,
             numpad: true,
             keyboard_layout: String::new(),
             keyboard_profile: default_keyboard_profile(),
@@ -153,6 +159,7 @@ impl GuiConfig {
             pointer_scale: sane_scale(self.pointer_scale),
             scroll_scale: sane_scale(self.scroll_scale),
             invert_scroll: self.invert_scroll,
+            ctrl_as_cmd: self.ctrl_as_cmd,
             sync_dir: None,
             numpad: self.numpad,
             keyboard_profile: self.keyboard_profile.clone(),
@@ -213,6 +220,7 @@ clipboard = true
         assert_eq!(cfg.pointer_scale, 1.0);
         assert_eq!(cfg.scroll_scale, 1.0);
         assert!(!cfg.invert_scroll);
+        assert!(!cfg.ctrl_as_cmd);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -247,6 +255,15 @@ clipboard = true
         let session = cfg.session_config().unwrap();
         assert_eq!(session.scroll_scale, 1.0);
         assert!(session.invert_scroll);
+    }
+
+    #[test]
+    fn ctrl_as_cmd_defaults_off_and_parses() {
+        let missing: GuiConfig = toml::from_str("screen_name = \"desk\"\n").unwrap();
+        assert!(!missing.ctrl_as_cmd);
+        let set: GuiConfig = toml::from_str("ctrl_as_cmd = true\n").unwrap();
+        assert!(set.ctrl_as_cmd);
+        assert!(set.session_config().unwrap().ctrl_as_cmd);
     }
 
     #[test]

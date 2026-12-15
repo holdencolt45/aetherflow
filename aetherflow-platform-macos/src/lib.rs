@@ -34,6 +34,8 @@ use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
 
+mod modifiers;
+
 // ============================================================================
 // ENTRY GEOMETRY — platform-independent so it is testable off a Mac
 // ============================================================================
@@ -91,7 +93,7 @@ pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
 mod mac {
     use super::*;
     use core_graphics::event::{
-        CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit,
+        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
@@ -266,25 +268,18 @@ mod mac {
         Ok(())
     }
 
-    /// Delegates to the canonical HID usage -> macOS virtual keycode table
-    /// in `aetherflow_platform::keycodes` (kept there so the inject and
-    /// capture directions can never silently drift apart from each other,
-    /// and so Wayland/Windows share the exact same HID usage numbering).
-    fn hid_usage_to_macos_keycode(hid_usage: u32) -> Option<u16> {
-        aetherflow_platform::keycodes::hid_to_macos(hid_usage)
-    }
-
-    pub(super) fn post_key(hid_usage: u32, state: KeyState) -> Result<()> {
-        let keycode = hid_usage_to_macos_keycode(hid_usage).ok_or_else(|| {
-            anyhow::anyhow!(
-                "no macOS virtual-keycode mapping for HID usage 0x{hid_usage:02x} -- \
-                 only a common subset (letters, digits, whitespace/control, arrows, \
-                 modifiers, F1-F12) is mapped so far"
-            )
-        })?;
+    /// Post one planned key. Modifier keys are `FlagsChanged` with the
+    /// flags of whatever is held after this change. Other keys are ordinary
+    /// key-down/up events carrying those same flags, which is what makes
+    /// Command+C a copy instead of the letter c.
+    fn post_plan(plan: &crate::modifiers::KeyPlan) -> Result<()> {
         let source = event_source()?;
-        let event = CGEvent::new_keyboard_event(source, keycode, matches!(state, KeyState::Pressed))
+        let event = CGEvent::new_keyboard_event(source, plan.keycode, plan.down)
             .map_err(|_| anyhow::anyhow!("failed to create keyboard CGEvent"))?;
+        if plan.flags_changed {
+            event.set_type(CGEventType::FlagsChanged);
+        }
+        event.set_flags(CGEventFlags::from_bits_retain(plan.flags));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -297,8 +292,12 @@ mod mac {
     /// `release_all()`, alongside the entry edge being watched for a
     /// return and the motion scale set on entry.
     pub(super) struct Client {
+        /// Non-modifier keys currently down. Modifiers live in `mods`.
         keys: HashSet<u32>,
         buttons: HashSet<MouseButton>,
+        mods: crate::modifiers::HeldMods,
+        /// When set, Ctrl is injected as Command and Super/Win as Control.
+        ctrl_as_cmd: bool,
         entry: Option<crate::entry::EntryTrack>,
         /// Motion factor from settings. 1.0 is 1:1 with the host.
         pointer_scale: f64,
@@ -318,10 +317,13 @@ mod mac {
             pointer_scale: f64,
             scroll_scale: f64,
             invert_scroll: bool,
+            ctrl_as_cmd: bool,
         ) -> Self {
             Self {
                 keys: HashSet::new(),
                 buttons: HashSet::new(),
+                mods: crate::modifiers::HeldMods::new(caps_lock().unwrap_or(false)),
+                ctrl_as_cmd,
                 entry: None,
                 pointer_scale,
                 scale: pointer_scale,
@@ -354,14 +356,32 @@ mod mac {
                     if matches!(state, KeyState::Pressed) {
                         set_caps_lock(!caps_lock()?)?;
                     }
+                    self.sync_caps()?;
                     Ok(())
                 }
                 InjectCmd::Key { hid_usage, state } => {
-                    post_key(hid_usage, state)?;
-                    if matches!(state, KeyState::Pressed) {
-                        self.keys.insert(hid_usage);
-                    } else {
-                        self.keys.remove(&hid_usage);
+                    let down = matches!(state, KeyState::Pressed);
+                    let (plan, next) = crate::modifiers::plan_key(
+                        &self.mods,
+                        hid_usage,
+                        down,
+                        self.ctrl_as_cmd,
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no macOS virtual-keycode mapping for HID usage 0x{hid_usage:02x} -- \
+                             only a common subset (letters, digits, whitespace/control, arrows, \
+                             modifiers, F1-F12) is mapped so far"
+                        )
+                    })?;
+                    post_plan(&plan)?;
+                    self.mods = next;
+                    if !plan.flags_changed {
+                        if down {
+                            self.keys.insert(hid_usage);
+                        } else {
+                            self.keys.remove(&hid_usage);
+                        }
                     }
                     Ok(())
                 }
@@ -377,14 +397,33 @@ mod mac {
                     if caps_lock()? != on {
                         set_caps_lock(on)?;
                     }
+                    self.sync_caps()?;
                     Ok(())
                 }
             }
         }
 
+        /// Mirror the HID lock into the flags later keys carry. A lock that
+        /// did not change posts nothing.
+        fn sync_caps(&mut self) -> Result<()> {
+            let on = caps_lock()?;
+            if let Some((plan, next)) = crate::modifiers::sync_caps(&self.mods, on) {
+                post_plan(&plan)?;
+                self.mods = next;
+            }
+            Ok(())
+        }
+
         fn release_held(&mut self) {
+            for plan in crate::modifiers::release_modifiers(&mut self.mods) {
+                let _ = post_plan(&plan);
+            }
             for k in self.keys.drain() {
-                let _ = post_key(k, KeyState::Released);
+                if let Some((plan, _)) =
+                    crate::modifiers::plan_key(&self.mods, k, false, self.ctrl_as_cmd)
+                {
+                    let _ = post_plan(&plan);
+                }
             }
             for b in self.buttons.drain() {
                 let _ = post_mouse_button(b, MouseButtonState::Released);
@@ -472,24 +511,36 @@ pub struct MacOSInjector {
 
 impl MacOSInjector {
     pub fn new() -> Self {
-        Self::with_motion(1.0, 1.0, false)
+        Self::with_motion(1.0, 1.0, false, false)
     }
 
     /// `pointer_scale` replaces edge-length motion scaling. 1.0 is 1:1
     /// with the host. `scroll_scale` multiplies wire scroll pixels.
     /// `invert_scroll` flips the direction after the macOS sign conversion.
-    pub fn with_motion(pointer_scale: f64, scroll_scale: f64, invert_scroll: bool) -> Self {
+    /// `ctrl_as_cmd` swaps Ctrl and Command. The default leaves Ctrl as
+    /// Control and Super/Win/Meta as Command.
+    pub fn with_motion(
+        pointer_scale: f64,
+        scroll_scale: f64,
+        invert_scroll: bool,
+        ctrl_as_cmd: bool,
+    ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InjectCmd>();
         let (return_tx, return_rx) = mpsc::unbounded_channel::<i32>();
 
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
-            let mut client =
-                mac::Client::new(return_tx, pointer_scale, scroll_scale, invert_scroll);
+            let mut client = mac::Client::new(
+                return_tx,
+                pointer_scale,
+                scroll_scale,
+                invert_scroll,
+                ctrl_as_cmd,
+            );
             #[cfg(not(target_os = "macos"))]
             {
                 drop(return_tx);
-                let _ = (pointer_scale, scroll_scale, invert_scroll);
+                let _ = (pointer_scale, scroll_scale, invert_scroll, ctrl_as_cmd);
             }
 
             while let Some(cmd) = cmd_rx.recv().await {
