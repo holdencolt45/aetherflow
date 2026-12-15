@@ -46,6 +46,32 @@ use tracing::warn;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) use aetherflow_platform::entry;
 
+/// Convert one wire scroll event into macOS pixel-scroll units.
+///
+/// The wire is pixel-like on every host that sends scroll: positive `dy`
+/// is down, positive `dx` is right, about 15 per wheel notch. macOS pixel
+/// scroll is the opposite on the vertical axis (positive is up) and the
+/// same on the horizontal (positive is right). `invert` flips both axes
+/// after that conversion. Whole pixels are returned; the fractional part
+/// stays in the remainders so a scale that is not an integer still adds up.
+pub(crate) fn macos_scroll_pixels(
+    dx: i32,
+    dy: i32,
+    scale: f64,
+    invert: bool,
+    rem_x: f64,
+    rem_y: f64,
+) -> (i32, i32, f64, f64) {
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let sign = if invert { -1.0 } else { 1.0 };
+    let sx = dx as f64 * scale * sign + rem_x;
+    // Negate vertical: wire-down becomes the negative pixel delta macOS
+    // treats as down.
+    let sy = -(dy as f64) * scale * sign + rem_y;
+    let (ox, oy) = (sx.trunc(), sy.trunc());
+    (ox as i32, oy as i32, sx - ox, sy - oy)
+}
+
 // ============================================================================
 // INJECTION MODULE
 // ============================================================================
@@ -231,9 +257,10 @@ mod mac {
 
     pub(super) fn post_scroll(dx: i32, dy: i32) -> Result<()> {
         let source = event_source()?;
-        // CGEventCreateScrollWheelEvent2's wheel1 is vertical, wheel2 is
-        // horizontal -- matches Apple's documented ordering.
-        let event = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, dy, dx, 0)
+        // Pixel units. The wire value is already pixels (about 15 per
+        // notch). Posting that number as lines made one notch 15 lines.
+        // wheel1 is vertical, wheel2 is horizontal.
+        let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 2, dy, dx, 0)
             .map_err(|_| anyhow::anyhow!("failed to create scroll CGEvent"))?;
         event.post(CGEventTapLocation::HID);
         Ok(())
@@ -278,11 +305,20 @@ mod mac {
         scale: f64,
         rem_x: f64,
         rem_y: f64,
+        scroll_scale: f64,
+        invert_scroll: bool,
+        scroll_rem_x: f64,
+        scroll_rem_y: f64,
         return_tx: mpsc::UnboundedSender<i32>,
     }
 
     impl Client {
-        pub(super) fn new(return_tx: mpsc::UnboundedSender<i32>, pointer_scale: f64) -> Self {
+        pub(super) fn new(
+            return_tx: mpsc::UnboundedSender<i32>,
+            pointer_scale: f64,
+            scroll_scale: f64,
+            invert_scroll: bool,
+        ) -> Self {
             Self {
                 keys: HashSet::new(),
                 buttons: HashSet::new(),
@@ -291,6 +327,10 @@ mod mac {
                 scale: pointer_scale,
                 rem_x: 0.0,
                 rem_y: 0.0,
+                scroll_scale,
+                invert_scroll,
+                scroll_rem_x: 0.0,
+                scroll_rem_y: 0.0,
                 return_tx,
             }
         }
@@ -307,7 +347,7 @@ mod mac {
                     }
                     Ok(())
                 }
-                InjectCmd::Scroll { dx, dy } => post_scroll(dx, dy),
+                InjectCmd::Scroll { dx, dy } => self.scroll(dx, dy),
                 InjectCmd::Key { hid_usage: HID_CAPS_LOCK, state } => {
                     // The posted key would not change the lock. Hosts that
                     // also send Modifiers follow up with the absolute state.
@@ -374,6 +414,23 @@ mod mac {
             post_move_to(target, ox as i32, oy as i32, self.buttons.iter().next().copied())
         }
 
+        fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+            let (px, py, rx, ry) = super::macos_scroll_pixels(
+                dx,
+                dy,
+                self.scroll_scale,
+                self.invert_scroll,
+                self.scroll_rem_x,
+                self.scroll_rem_y,
+            );
+            self.scroll_rem_x = rx;
+            self.scroll_rem_y = ry;
+            if px == 0 && py == 0 {
+                return Ok(());
+            }
+            post_scroll(px, py)
+        }
+
         fn enter_at(&mut self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
             let displays = displays()?;
             let display = crate::entry::entry_display(&displays, host_edge)
@@ -386,6 +443,8 @@ mod mac {
             self.scale = self.pointer_scale;
             self.rem_x = 0.0;
             self.rem_y = 0.0;
+            self.scroll_rem_x = 0.0;
+            self.scroll_rem_y = 0.0;
             self.entry = Some(crate::entry::EntryTrack { host_edge, display, bounds });
             post_move_to(CGPoint::new(x, y), 0, 0, None)?;
             info!(x, y, along_bp, host_edge, host_w, host_h, scale = self.scale, "warped pointer to entry edge");
@@ -413,22 +472,24 @@ pub struct MacOSInjector {
 
 impl MacOSInjector {
     pub fn new() -> Self {
-        Self::with_pointer_scale(1.0)
+        Self::with_motion(1.0, 1.0, false)
     }
 
     /// `pointer_scale` replaces edge-length motion scaling. 1.0 is 1:1
-    /// with the host.
-    pub fn with_pointer_scale(pointer_scale: f64) -> Self {
+    /// with the host. `scroll_scale` multiplies wire scroll pixels.
+    /// `invert_scroll` flips the direction after the macOS sign conversion.
+    pub fn with_motion(pointer_scale: f64, scroll_scale: f64, invert_scroll: bool) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InjectCmd>();
         let (return_tx, return_rx) = mpsc::unbounded_channel::<i32>();
 
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
-            let mut client = mac::Client::new(return_tx, pointer_scale);
+            let mut client =
+                mac::Client::new(return_tx, pointer_scale, scroll_scale, invert_scroll);
             #[cfg(not(target_os = "macos"))]
             {
                 drop(return_tx);
-                let _ = pointer_scale;
+                let _ = (pointer_scale, scroll_scale, invert_scroll);
             }
 
             while let Some(cmd) = cmd_rx.recv().await {
@@ -2545,5 +2606,45 @@ impl Clipboard for MacOSClipboard {
             let _ = (mime, data);
             anyhow::bail!("MacOSClipboard::write not available on a non-macOS host")
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::macos_scroll_pixels;
+
+    #[test]
+    fn one_notch_down_is_fifteen_pixels_down() {
+        // Wire +15 is one notch down. macOS positive pixel scroll is up.
+        let (x, y, rx, ry) = macos_scroll_pixels(0, 15, 1.0, false, 0.0, 0.0);
+        assert_eq!((x, y, rx, ry), (0, -15, 0.0, 0.0));
+    }
+
+    #[test]
+    fn one_notch_up_and_right_keep_their_signs() {
+        let (x, y, rx, ry) = macos_scroll_pixels(15, -15, 1.0, false, 0.0, 0.0);
+        assert_eq!((x, y, rx, ry), (15, 15, 0.0, 0.0));
+    }
+
+    #[test]
+    fn invert_flips_the_corrected_direction() {
+        let (x, y, _, _) = macos_scroll_pixels(15, 15, 1.0, true, 0.0, 0.0);
+        assert_eq!((x, y), (-15, 15));
+    }
+
+    #[test]
+    fn fractional_scale_keeps_a_remainder() {
+        let (x, y, rx, ry) = macos_scroll_pixels(0, 15, 0.5, false, 0.0, 0.0);
+        assert_eq!((x, y), (0, -7));
+        assert_eq!(ry, -0.5);
+        assert_eq!(rx, 0.0);
+        let (x2, y2, rx2, ry2) = macos_scroll_pixels(0, 15, 0.5, false, rx, ry);
+        assert_eq!((x2, y2, rx2, ry2), (0, -8, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_non_finite_scale_is_treated_as_one() {
+        let (x, y, _, _) = macos_scroll_pixels(0, 15, f64::NAN, false, 0.0, 0.0);
+        assert_eq!((x, y), (0, -15));
     }
 }

@@ -30,6 +30,14 @@ pub struct GuiConfig {
     /// still use that ratio. Missing from older files.
     #[serde(default = "default_scale")]
     pub pointer_scale: f64,
+    /// Multiplies scroll pixels on a Mac client after the direction is
+    /// corrected. 1.0 keeps the host's distance. Missing from older files.
+    #[serde(default = "default_scale")]
+    pub scroll_scale: f64,
+    /// Flip the corrected scroll direction on a Mac client. Off when the
+    /// file omits it.
+    #[serde(default)]
+    pub invert_scroll: bool,
     /// Number pad. Missing file, and a file that omits the field, mean on.
     #[serde(default = "default_numpad")]
     pub numpad: bool,
@@ -97,6 +105,8 @@ impl Default for GuiConfig {
             clipboard: true,
             flatten_mac_accel: true,
             pointer_scale: default_scale(),
+            scroll_scale: default_scale(),
+            invert_scroll: false,
             numpad: true,
             keyboard_layout: String::new(),
             keyboard_profile: default_keyboard_profile(),
@@ -141,6 +151,8 @@ impl GuiConfig {
             clipboard: self.clipboard,
             flatten_mac_accel: self.flatten_mac_accel,
             pointer_scale: sane_scale(self.pointer_scale),
+            scroll_scale: sane_scale(self.scroll_scale),
+            invert_scroll: self.invert_scroll,
             sync_dir: None,
             numpad: self.numpad,
             keyboard_profile: self.keyboard_profile.clone(),
@@ -162,6 +174,7 @@ pub fn load(data_dir: &Path) -> Result<GuiConfig> {
     let mut cfg: GuiConfig = toml::from_str(&text)
         .with_context(|| format!("{} exists but did not parse", file.display()))?;
     cfg.pointer_scale = sane_scale(cfg.pointer_scale);
+    cfg.scroll_scale = sane_scale(cfg.scroll_scale);
     Ok(cfg)
 }
 
@@ -198,6 +211,8 @@ clipboard = true
         let cfg = load(&dir).unwrap();
         assert!(cfg.flatten_mac_accel);
         assert_eq!(cfg.pointer_scale, 1.0);
+        assert_eq!(cfg.scroll_scale, 1.0);
+        assert!(!cfg.invert_scroll);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -216,6 +231,22 @@ clipboard = true
         let mut cfg = GuiConfig::default();
         cfg.pointer_scale = 1000.0;
         assert_eq!(cfg.session_config().unwrap().pointer_scale, 20.0);
+    }
+
+    #[test]
+    fn scroll_settings_default_parse_and_clamp() {
+        let missing: GuiConfig = toml::from_str("screen_name = \"desk\"\n").unwrap();
+        assert_eq!(missing.scroll_scale, 1.0);
+        assert!(!missing.invert_scroll);
+        let set: GuiConfig = toml::from_str("scroll_scale = 0.5\ninvert_scroll = true\n").unwrap();
+        assert_eq!(set.scroll_scale, 0.5);
+        assert!(set.invert_scroll);
+        let mut cfg = GuiConfig::default();
+        cfg.scroll_scale = -4.0;
+        cfg.invert_scroll = true;
+        let session = cfg.session_config().unwrap();
+        assert_eq!(session.scroll_scale, 1.0);
+        assert!(session.invert_scroll);
     }
 
     #[test]

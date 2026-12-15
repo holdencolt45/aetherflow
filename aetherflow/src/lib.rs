@@ -111,6 +111,10 @@ pub struct SessionConfig {
     /// Mac client pointer speed. 1.0 is 1:1 with the host. Linux and
     /// Windows clients ignore this and still scale by edge length.
     pub pointer_scale: f64,
+    /// Mac client scroll distance. 1.0 keeps the host's pixel distance.
+    pub scroll_scale: f64,
+    /// Flip the corrected scroll direction on a Mac client.
+    pub invert_scroll: bool,
     pub sync_dir: Option<PathBuf>,
     /// When true, the injecting side locks NumLock so a number pad on
     /// the other computer types digits. Install default is true.
@@ -347,6 +351,8 @@ async fn run_configured(
         cfg.numpad,
         &cfg.keyboard_profile,
         cfg.pointer_scale,
+        cfg.scroll_scale,
+        cfg.invert_scroll,
     )
     .map_err(setup)?;
     let clip = build_clipboard(cfg.clipboard).map_err(setup)?;
@@ -515,6 +521,8 @@ pub fn build_session_role(
     numpad: bool,
     keyboard_profile: &str,
     _pointer_scale: f64,
+    _scroll_scale: f64,
+    _invert_scroll: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
     use aetherflow_platform::InputCapture;
@@ -592,6 +600,8 @@ pub fn build_session_role(
     _numpad: bool,
     keyboard_profile: &str,
     pointer_scale: f64,
+    scroll_scale: f64,
+    invert_scroll: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
@@ -600,7 +610,11 @@ pub fn build_session_role(
             capture: Arc::new(MacOSCapture::with_edge(edge).with_keyboard_profile(keyboard_profile)),
         }),
         MachineRole::Client => Ok(SessionRole::Client {
-            injector: Arc::new(MacOSInjector::with_pointer_scale(pointer_scale)),
+            injector: Arc::new(MacOSInjector::with_motion(
+                pointer_scale,
+                scroll_scale,
+                invert_scroll,
+            )),
         }),
     }
 }
@@ -613,6 +627,8 @@ pub fn build_session_role(
     _numpad: bool,
     _keyboard_profile: &str,
     _pointer_scale: f64,
+    _scroll_scale: f64,
+    _invert_scroll: bool,
 ) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
@@ -634,6 +650,8 @@ pub fn build_session_role(
     _numpad: bool,
     _keyboard_profile: &str,
     _pointer_scale: f64,
+    _scroll_scale: f64,
+    _invert_scroll: bool,
 ) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }
