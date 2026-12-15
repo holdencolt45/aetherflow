@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
 
+mod display_wake;
 mod modifiers;
 
 // ============================================================================
@@ -145,6 +146,41 @@ mod mac {
             .collect())
     }
 
+    /// Active (drawable) count, then online count. Online includes a
+    /// display whose panel is asleep; active does not.
+    fn display_counts() -> (usize, usize) {
+        use core_graphics::display::CGDisplay;
+        let active = CGDisplay::active_displays().map(|ids| ids.len()).unwrap_or(0);
+        let online = unsafe {
+            let mut count = 0u32;
+            let rc = CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count);
+            if rc == 0 { count as usize } else { 0 }
+        };
+        (active, online)
+    }
+
+    /// Tell powerd the user is here, which turns a sleeping panel back on.
+    /// The assertion id is reused so repeated calls during the wait count
+    /// as one stretch of activity. The system drops it on its own.
+    fn declare_user_activity() {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        static ID: AtomicU32 = AtomicU32::new(0);
+        static WARNED: AtomicBool = AtomicBool::new(false);
+
+        let name = CFString::new("AetherFlow crossed onto this Mac");
+        let mut id = ID.load(Ordering::Relaxed);
+        // kIOPMUserActiveLocal. Remote activity does not wake the panel.
+        let kr = unsafe { IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef().cast(), 0, &mut id) };
+        if kr == 0 {
+            ID.store(id, Ordering::Relaxed);
+        } else if !WARNED.swap(true, Ordering::Relaxed) {
+            warn!("could not wake the display (IOReturn {kr})");
+        }
+    }
+
     /// Moves the cursor to `target`. `dx`/`dy` fill the relative-motion
     /// fields, matching what a genuine HID mouse-moved event carries --
     /// some apps (games, drawing tools) read these instead of / in
@@ -179,6 +215,15 @@ mod mac {
         fn IOObjectRelease(object: u32) -> i32;
         fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
         fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+        /// Wakes the display. `user_type` 0 is `kIOPMUserActiveLocal`.
+        fn IOPMAssertionDeclareUserActivity(
+            assertion_name: *const std::ffi::c_void,
+            user_type: u32,
+            assertion_id: *mut u32,
+        ) -> i32;
+    }
+    extern "C" {
+        fn CGGetOnlineDisplayList(max_displays: u32, online: *mut u32, count: *mut u32) -> i32;
     }
     extern "C" {
         static mach_task_self_: u32;
@@ -309,6 +354,9 @@ mod mac {
         scroll_rem_x: f64,
         scroll_rem_y: f64,
         return_tx: mpsc::UnboundedSender<i32>,
+        /// The display had to be woken for this entry. The next real input
+        /// declares activity again, in case the panel is still coming on.
+        wake_next_input: bool,
     }
 
     impl Client {
@@ -334,10 +382,75 @@ mod mac {
                 scroll_rem_x: 0.0,
                 scroll_rem_y: 0.0,
                 return_tx,
+                wake_next_input: false,
+            }
+        }
+
+        /// Wake a sleeping panel, wait until a display is drawable, then
+        /// place the cursor. If that does not happen inside the budget,
+        /// tell the host to take the pointer back.
+        pub(super) async fn enter_when_display_ready(
+            &mut self,
+            along_bp: i32,
+            host_edge: i32,
+            host_w: i32,
+            host_h: i32,
+        ) -> Result<()> {
+            use crate::display_wake::{
+                entry_display_decision, EntryDisplayDecision, DISPLAY_WAKE_BUDGET, DISPLAY_WAKE_POLL,
+            };
+
+            let started = std::time::Instant::now();
+            let mut had_to_wait = false;
+            declare_user_activity();
+            loop {
+                let (active, online) = display_counts();
+                match entry_display_decision(active, online, started.elapsed(), DISPLAY_WAKE_BUDGET) {
+                    EntryDisplayDecision::Place => break,
+                    EntryDisplayDecision::ReturnControl => {
+                        warn!(
+                            active,
+                            online,
+                            waited_ms = started.elapsed().as_millis(),
+                            "no display for entry; returning control"
+                        );
+                        let _ = self.return_tx.send(along_bp);
+                        return Ok(());
+                    }
+                    EntryDisplayDecision::WakeAndWait => {
+                        had_to_wait = true;
+                        declare_user_activity();
+                        tokio::time::sleep(DISPLAY_WAKE_POLL).await;
+                    }
+                }
+            }
+            if had_to_wait {
+                info!(waited_ms = started.elapsed().as_millis(), "display woke for entry");
+                self.wake_next_input = true;
+            }
+            if let Err(e) = self.enter_at(along_bp, host_edge, host_w, host_h) {
+                warn!("enter_at failed: {e}; returning control");
+                let _ = self.return_tx.send(along_bp);
+            }
+            Ok(())
+        }
+
+        fn poke_display(&mut self, cmd: &InjectCmd) {
+            let input = matches!(
+                cmd,
+                InjectCmd::MoveRel { .. }
+                    | InjectCmd::MouseButton { .. }
+                    | InjectCmd::Scroll { .. }
+                    | InjectCmd::Key { .. }
+            );
+            if input && self.wake_next_input {
+                self.wake_next_input = false;
+                declare_user_activity();
             }
         }
 
         pub(super) fn handle(&mut self, cmd: &InjectCmd) -> Result<()> {
+            self.poke_display(cmd);
             match *cmd {
                 InjectCmd::MoveRel { dx, dy } => self.move_rel(dx, dy),
                 InjectCmd::MouseButton { button, state } => {
@@ -545,8 +658,17 @@ impl MacOSInjector {
 
             while let Some(cmd) = cmd_rx.recv().await {
                 #[cfg(target_os = "macos")]
-                if let Err(e) = client.handle(&cmd) {
-                    warn!("MacOSInjector: {e}");
+                {
+                    let result = if let InjectCmd::EnterAt { along_bp, host_edge, host_w, host_h } = cmd {
+                        client
+                            .enter_when_display_ready(along_bp, host_edge, host_w, host_h)
+                            .await
+                    } else {
+                        client.handle(&cmd)
+                    };
+                    if let Err(e) = result {
+                        warn!("MacOSInjector: {e}");
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
