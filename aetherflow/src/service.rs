@@ -189,24 +189,16 @@ fn xml_escape(s: &str) -> String {
 
 /// The program the LaunchAgent should run for the app at `exe`.
 ///
-/// On macOS the service is a separate background-only app nested in the main
-/// one, so it has no Dock tile of its own and does not share the window's app
-/// identity. Falls back to `exe` when there is no such helper (a plain
-/// `cargo build`).
+/// This is the main app binary, not the nested "AetherFlow Service" helper.
+/// Local Network privacy is granted per bundle id. A launchd agent whose
+/// bundle id was `com.aetherflow.aetherflow.service` was denied every LAN
+/// connect ("No route to host") while `com.aetherflow.aetherflow` was
+/// allowed, and a background agent does not get a reliable prompt of its
+/// own. `aetherflow-gui --service` sets an accessory activation policy,
+/// which launch services report as UIElement, so the main binary does not
+/// keep a Dock tile. That tile is why the helper existed.
 pub fn service_executable(exe: &Path) -> PathBuf {
-    let helper = (|| {
-        let name = exe.file_name()?;
-        let macos_dir = exe.parent()?;
-        let contents = macos_dir.parent()?;
-        if macos_dir.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
-            return None;
-        }
-        let helper = contents
-            .join("Library/LoginItems/AetherFlow Service.app/Contents/MacOS")
-            .join(name);
-        helper.is_file().then_some(helper)
-    })();
-    helper.unwrap_or_else(|| exe.to_path_buf())
+    exe.to_path_buf()
 }
 
 /// The LaunchAgent for `exe`. With `restart`, launchd starts it again
@@ -471,6 +463,24 @@ pub fn is_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_agent_runs_the_main_binary_not_the_nested_helper() {
+        let root = std::env::temp_dir().join(format!("aetherflow-bundle-{}", std::process::id()));
+        let exe = root.join("AetherFlow.app/Contents/MacOS/aetherflow-gui");
+        let helper = root.join(
+            "AetherFlow.app/Contents/Library/LoginItems/AetherFlow Service.app/Contents/MacOS/aetherflow-gui",
+        );
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"main").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+        assert_eq!(service_executable(&exe), exe);
+        let agent = launch_agent(&service_executable(&exe), Path::new("/tmp/a.log"), true);
+        assert!(agent.contains(exe.to_str().unwrap()));
+        assert!(!agent.contains("AetherFlow Service.app"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn launch_agent_restarts_only_on_failure_when_asked() {
