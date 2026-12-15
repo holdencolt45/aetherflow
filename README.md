@@ -53,6 +53,10 @@ Super, Win, and Meta arrive as HID 0xE3 (left) and 0xE7 (right). A Linux host se
 
 A KDE host inhibits the compositor's keyboard shortcuts on the capture surface while the pointer is on the other computer (`zwp_keyboard_shortcuts_inhibit_manager_v1`). The inhibitor is destroyed when control comes back, on disconnect, and when AetherFlow shuts down. Without it, KWin treats Meta as its own shortcut. The launcher or overview opens, the capture surface loses the keyboard (so the Meta release is never forwarded), and the pointer leaves the strip. That leave is what ends the capture. KWin 6 advertises the protocol. No KDE setting has to be changed. When the pointer is on the KDE machine, Meta shortcuts work as usual, because the inhibitor exists only while the pointer is captured. If a compositor does not advertise the protocol, AetherFlow logs that once and keeps going.
 
+A sleeping Mac display is not in the active display list. A crossing used to fail to place the cursor, and the host kept the pointer, so it sat trapped on the edge while the panel stayed dark. The Mac client now declares local user activity when control arrives (`IOPMAssertionDeclareUserActivity`), which turns the panel on. It waits up to two seconds for a display to become active. Online displays count as present while the panel is still asleep. If none becomes active, the client sends Leave and the host puts the pointer back. The first input after a wake declares activity once more.
+
+Both sides send Ping once a second and answer Ping with Pong. Any message resets the silence timer. If a peer has sent at least one Ping or Pong and then nothing arrives for three seconds (three missed pings), the session ends, the host releases the pointer onto the local desktop, and the usual reconnect runs. An older peer that never sends Ping or Pong is not dropped for being quiet. TCP keepalive is left at the operating system's own timer: the Rust API only turns the socket option on, and the idle and probe intervals are not the same on macOS and Linux.
+
 The command-line `aetherflow` binary is separate. Installing the app does not replace it.
 
 ## Goals
