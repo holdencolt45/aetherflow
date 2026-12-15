@@ -108,6 +108,9 @@ pub struct SessionConfig {
     pub clipboard: bool,
     /// Compensate Mac pointer acceleration when a Mac is the host.
     pub flatten_mac_accel: bool,
+    /// Mac client pointer speed. 1.0 is 1:1 with the host. Linux and
+    /// Windows clients ignore this and still scale by edge length.
+    pub pointer_scale: f64,
     pub sync_dir: Option<PathBuf>,
     /// When true, the injecting side locks NumLock so a number pad on
     /// the other computer types digits. Install default is true.
@@ -337,8 +340,15 @@ async fn run_configured(
         }
     }
     let cert_mgr = CertManager::new(dir.clone());
-    let session_role = build_session_role(cfg.role, cfg.edge, cfg.flatten_mac_accel, cfg.numpad, &cfg.keyboard_profile)
-        .map_err(setup)?;
+    let session_role = build_session_role(
+        cfg.role,
+        cfg.edge,
+        cfg.flatten_mac_accel,
+        cfg.numpad,
+        &cfg.keyboard_profile,
+        cfg.pointer_scale,
+    )
+    .map_err(setup)?;
     let clip = build_clipboard(cfg.clipboard).map_err(setup)?;
     let (external, _sync_task) = match &cfg.sync_dir {
         Some(dir) => {
@@ -504,6 +514,7 @@ pub fn build_session_role(
     flatten_mac_accel: bool,
     numpad: bool,
     keyboard_profile: &str,
+    _pointer_scale: f64,
 ) -> Result<SessionRole> {
     use aetherflow_platform_wayland::{WaylandCapture, WaylandInjector};
     use aetherflow_platform::InputCapture;
@@ -580,6 +591,7 @@ pub fn build_session_role(
     _flatten_mac_accel: bool,
     _numpad: bool,
     keyboard_profile: &str,
+    pointer_scale: f64,
 ) -> Result<SessionRole> {
     use aetherflow_platform_macos::{MacOSCapture, MacOSInjector};
 
@@ -588,7 +600,7 @@ pub fn build_session_role(
             capture: Arc::new(MacOSCapture::with_edge(edge).with_keyboard_profile(keyboard_profile)),
         }),
         MachineRole::Client => Ok(SessionRole::Client {
-            injector: Arc::new(MacOSInjector::new()),
+            injector: Arc::new(MacOSInjector::with_pointer_scale(pointer_scale)),
         }),
     }
 }
@@ -600,6 +612,7 @@ pub fn build_session_role(
     _flatten_mac_accel: bool,
     _numpad: bool,
     _keyboard_profile: &str,
+    _pointer_scale: f64,
 ) -> Result<SessionRole> {
     use aetherflow_platform_windows::{WindowsCapture, WindowsInjector};
 
@@ -620,6 +633,7 @@ pub fn build_session_role(
     _flatten_mac_accel: bool,
     _numpad: bool,
     _keyboard_profile: &str,
+    _pointer_scale: f64,
 ) -> Result<SessionRole> {
     anyhow::bail!("no platform input driver wired up for this OS yet")
 }

@@ -273,6 +273,8 @@ mod mac {
         keys: HashSet<u32>,
         buttons: HashSet<MouseButton>,
         entry: Option<crate::entry::EntryTrack>,
+        /// Motion factor from settings. 1.0 is 1:1 with the host.
+        pointer_scale: f64,
         scale: f64,
         rem_x: f64,
         rem_y: f64,
@@ -280,12 +282,13 @@ mod mac {
     }
 
     impl Client {
-        pub(super) fn new(return_tx: mpsc::UnboundedSender<i32>) -> Self {
+        pub(super) fn new(return_tx: mpsc::UnboundedSender<i32>, pointer_scale: f64) -> Self {
             Self {
                 keys: HashSet::new(),
                 buttons: HashSet::new(),
                 entry: None,
-                scale: 1.0,
+                pointer_scale,
+                scale: pointer_scale,
                 rem_x: 0.0,
                 rem_y: 0.0,
                 return_tx,
@@ -377,7 +380,10 @@ mod mac {
                 .ok_or_else(|| anyhow::anyhow!("no displays to place the entry cursor on"))?;
             let bounds = crate::entry::bounding_box(&displays).expect("displays is non-empty");
             let (x, y) = crate::entry::entry_point(display, along_bp, host_edge);
-            self.scale = crate::entry::motion_scale(display, host_edge, host_w, host_h);
+            // Configured speed, not the edge-length ratio. 1.0 matches the
+            // host pixel for pixel. That ratio (client edge / host edge)
+            // made a 1080p Mac half speed against a 4K host.
+            self.scale = self.pointer_scale;
             self.rem_x = 0.0;
             self.rem_y = 0.0;
             self.entry = Some(crate::entry::EntryTrack { host_edge, display, bounds });
@@ -407,14 +413,23 @@ pub struct MacOSInjector {
 
 impl MacOSInjector {
     pub fn new() -> Self {
+        Self::with_pointer_scale(1.0)
+    }
+
+    /// `pointer_scale` replaces edge-length motion scaling. 1.0 is 1:1
+    /// with the host.
+    pub fn with_pointer_scale(pointer_scale: f64) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InjectCmd>();
         let (return_tx, return_rx) = mpsc::unbounded_channel::<i32>();
 
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
-            let mut client = mac::Client::new(return_tx);
+            let mut client = mac::Client::new(return_tx, pointer_scale);
             #[cfg(not(target_os = "macos"))]
-            drop(return_tx);
+            {
+                drop(return_tx);
+                let _ = pointer_scale;
+            }
 
             while let Some(cmd) = cmd_rx.recv().await {
                 #[cfg(target_os = "macos")]

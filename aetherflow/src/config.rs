@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Fields missing from the file take their defaults, so the installer can
 /// write a file that holds only `screen_name`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct GuiConfig {
     pub screen_name: String,
@@ -24,6 +24,12 @@ pub struct GuiConfig {
     /// from files written before this option existed, so default to on.
     #[serde(default = "default_true")]
     pub flatten_mac_accel: bool,
+    /// How far a Mac client's pointer moves for one pixel of host motion.
+    /// 1.0 is the same speed as the host. The old edge-length ratio made a
+    /// 1080p Mac half speed against a 4K host. Linux and Windows clients
+    /// still use that ratio. Missing from older files.
+    #[serde(default = "default_scale")]
+    pub pointer_scale: f64,
     /// Number pad. Missing file, and a file that omits the field, mean on.
     #[serde(default = "default_numpad")]
     pub numpad: bool,
@@ -46,6 +52,22 @@ pub struct GuiConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_scale() -> f64 {
+    1.0
+}
+
+/// A scale a hand can aim with. Not finite, or not positive, becomes 1.0.
+/// Anything else is clamped into 0.05..=20.
+fn sane_scale(value: f64) -> f64 {
+    const MIN: f64 = 0.05;
+    const MAX: f64 = 20.0;
+    if !value.is_finite() || value <= 0.0 {
+        1.0
+    } else {
+        value.clamp(MIN, MAX)
+    }
 }
 
 /// This machine's hostname, cut at the first dot (`Studio.local` is
@@ -74,6 +96,7 @@ impl Default for GuiConfig {
             edge: "right".into(),
             clipboard: true,
             flatten_mac_accel: true,
+            pointer_scale: default_scale(),
             numpad: true,
             keyboard_layout: String::new(),
             keyboard_profile: default_keyboard_profile(),
@@ -117,6 +140,7 @@ impl GuiConfig {
             edge: self.edge()?,
             clipboard: self.clipboard,
             flatten_mac_accel: self.flatten_mac_accel,
+            pointer_scale: sane_scale(self.pointer_scale),
             sync_dir: None,
             numpad: self.numpad,
             keyboard_profile: self.keyboard_profile.clone(),
@@ -135,7 +159,10 @@ pub fn load(data_dir: &Path) -> Result<GuiConfig> {
     }
     let text = std::fs::read_to_string(&file)
         .with_context(|| format!("could not read {}", file.display()))?;
-    toml::from_str(&text).with_context(|| format!("{} exists but did not parse", file.display()))
+    let mut cfg: GuiConfig = toml::from_str(&text)
+        .with_context(|| format!("{} exists but did not parse", file.display()))?;
+    cfg.pointer_scale = sane_scale(cfg.pointer_scale);
+    Ok(cfg)
 }
 
 pub fn save(data_dir: &Path, cfg: &GuiConfig) -> Result<()> {
@@ -168,8 +195,27 @@ edge = "right"
 clipboard = true
 "#;
         std::fs::write(path(&dir), old).unwrap();
-        assert!(load(&dir).unwrap().flatten_mac_accel);
+        let cfg = load(&dir).unwrap();
+        assert!(cfg.flatten_mac_accel);
+        assert_eq!(cfg.pointer_scale, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_scale_defaults_parses_and_clamps() {
+        let missing: GuiConfig = toml::from_str("screen_name = \"desk\"\n").unwrap();
+        assert_eq!(missing.pointer_scale, 1.0);
+        let set: GuiConfig = toml::from_str("pointer_scale = 1.5\n").unwrap();
+        assert_eq!(set.pointer_scale, 1.5);
+        assert_eq!(sane_scale(0.0), 1.0);
+        assert_eq!(sane_scale(-2.0), 1.0);
+        assert_eq!(sane_scale(f64::NAN), 1.0);
+        assert_eq!(sane_scale(f64::INFINITY), 1.0);
+        assert_eq!(sane_scale(100.0), 20.0);
+        assert_eq!(sane_scale(0.01), 0.05);
+        let mut cfg = GuiConfig::default();
+        cfg.pointer_scale = 1000.0;
+        assert_eq!(cfg.session_config().unwrap().pointer_scale, 20.0);
     }
 
     #[test]
