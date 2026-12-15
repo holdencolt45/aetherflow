@@ -18,6 +18,7 @@
 #include "protocol-edc-client.h"
 #include "protocol-rp-client.h"
 #include "protocol-xo-client.h"
+#include "protocol-ksi-client.h"
 
 /* ——————————————————————————————————————————————————————— */
 /* Monitor tracking (wl_output + zxdg_output_v1)                              */
@@ -205,6 +206,9 @@ static void registry_global(void *data, struct wl_registry *registry,
         uint32_t bind_version = version < 3 ? version : 3;
         ctx->xdg_output_mgr = wl_registry_bind(registry, name,
             &zxdg_output_manager_v1_interface, bind_version);
+    } else if (strcmp(interface, "zwp_keyboard_shortcuts_inhibit_manager_v1") == 0 && version >= 1) {
+        ctx->shortcuts_inhibit_mgr = wl_registry_bind(registry, name,
+            &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
     } else if (strcmp(interface, "wl_output") == 0) {
         /* Bind at min(advertised, 3) -- version 2 adds wl_output.done,
          * version 3 doesn't change this listener's shape but is the
@@ -348,6 +352,11 @@ bool aether_wayland_has_relative_pointer(const AetherWaylandCtx *ctx)
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx *ctx)
 {
     return ctx && ctx->xdg_output_mgr != NULL;
+}
+
+bool aether_wayland_has_keyboard_shortcuts_inhibit(const AetherWaylandCtx *ctx)
+{
+    return ctx && ctx->shortcuts_inhibit_mgr != NULL;
 }
 
 int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,

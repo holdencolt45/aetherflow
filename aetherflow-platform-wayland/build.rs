@@ -60,6 +60,10 @@ fn main() {
     let (_edc_h, edc_c) = generate_protocol(scanner, &protocol_dir.join("ext-data-control-v1.xml"), &out_dir, "edc");
     let (_rp_h, rp_c) = generate_protocol(scanner, &protocol_dir.join("relative-pointer.xml"), &out_dir, "rp");
     let (_xo_h, xo_c) = generate_protocol(scanner, &protocol_dir.join("xdg-output.xml"), &out_dir, "xo");
+    // keyboard-shortcuts-inhibit-unstable-v1. Vendored, same as the other
+    // extension XMLs: while the pointer is captured, the host asks the
+    // compositor not to eat Meta (KWin's launcher) on the capture surface.
+    let (_ksi_h, ksi_c) = generate_protocol(scanner, &protocol_dir.join("keyboard-shortcuts-inhibit-unstable-v1.xml"), &out_dir, "ksi");
     let xdg_xml = PathBuf::from(&wayland_protocols_dir).join("stable/xdg-shell/xdg-shell.xml");
     let (_xdg_h, xdg_c) = generate_protocol(scanner, &xdg_xml, &out_dir, "xdg");
 
@@ -110,6 +114,7 @@ fn main() {
         .file(&edc_c)
         .file(&rp_c)
         .file(&xo_c)
+        .file(&ksi_c)
         .file(&xdg_c);
     for path in &wayland_client_includes {
         build.include(path);
@@ -154,4 +159,5 @@ fn main() {
     println!("cargo:rerun-if-changed=c/protocol/ext-data-control-v1.xml");
     println!("cargo:rerun-if-changed=c/protocol/relative-pointer.xml");
     println!("cargo:rerun-if-changed=c/protocol/xdg-output.xml");
+    println!("cargo:rerun-if-changed=c/protocol/keyboard-shortcuts-inhibit-unstable-v1.xml");
 }

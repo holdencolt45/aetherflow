@@ -47,6 +47,7 @@
 #include "protocol-ls-client.h"
 #include "protocol-pc-client.h"
 #include "protocol-rp-client.h"
+#include "protocol-ksi-client.h"
 // Include core wayland-client
 #include <wayland-client.h>
 
@@ -116,6 +117,11 @@ struct edge_capture {
      * keyboard focus -- see aether_edge_capture_has_keyboard_focus(). */
     bool kbd_focus;
 
+    /* Compositor keyboard-shortcut inhibitor. Non-NULL only while the
+     * pointer is captured. Destroyed on return, disconnect, and shutdown
+     * so Meta on the host desktop keeps opening the launcher. */
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
+
     /* User data cookie */
     void *user_data;
 };
@@ -154,6 +160,7 @@ aether_edge_capture_destroy(struct edge_capture *ec)
 {
     if (!ec) return;
 
+    if (ec->inhibitor) zwp_keyboard_shortcuts_inhibitor_v1_destroy(ec->inhibitor);
     if (ec->relative_pointer) zwp_relative_pointer_v1_destroy(ec->relative_pointer);
     if (ec->locked_pointer) zwp_locked_pointer_v1_destroy(ec->locked_pointer);
     if (ec->keyboard) wl_keyboard_destroy(ec->keyboard);
@@ -875,6 +882,52 @@ bool
 aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec)
 {
     return ec && ec->kbd_focus;
+}
+
+static void
+handle_inhibitor_active(void *data, struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor)
+{
+    (void)data;
+    (void)inhibitor;
+}
+
+static void
+handle_inhibitor_inactive(void *data, struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor)
+{
+    (void)data;
+    (void)inhibitor;
+}
+
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener inhibitor_listener = {
+    .active = handle_inhibitor_active,
+    .inactive = handle_inhibitor_inactive,
+};
+
+int
+aether_edge_capture_set_shortcuts_inhibited(struct edge_capture *ec,
+    AetherWaylandCtx *ctx, bool inhibited)
+{
+    if (!ec) return 0;
+
+    if (!inhibited) {
+        if (!ec->inhibitor) return 0;
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(ec->inhibitor);
+        ec->inhibitor = NULL;
+        if (ctx && ctx->display) wl_display_flush(ctx->display);
+        return 2;
+    }
+
+    if (ec->inhibitor) return 0;
+    if (!ctx || !ctx->shortcuts_inhibit_mgr || !ctx->seat || !ec->surface) return -1;
+
+    ec->inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(
+        ctx->shortcuts_inhibit_mgr, ec->surface, ctx->seat);
+    if (!ec->inhibitor) return -1;
+
+    zwp_keyboard_shortcuts_inhibitor_v1_add_listener(
+        ec->inhibitor, &inhibitor_listener, ec);
+    if (ctx->display) wl_display_flush(ctx->display);
+    return 1;
 }
 
 /* ——————————————————————————————————————————————————————— */

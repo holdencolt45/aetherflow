@@ -27,6 +27,10 @@ struct AetherWaylandCtx {
     void *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
+    /* NULL when the compositor does not advertise it. Used only while the
+     * pointer is captured, so the host's own Meta shortcuts keep working
+     * the rest of the time. */
+    struct zwp_keyboard_shortcuts_inhibit_manager_v1 *shortcuts_inhibit_mgr;
 
     /* Monitor tracking (wl_output + zxdg_output_v1). Populated during the
      * registry roundtrips in aether_wayland_connect() and kept in a fixed
@@ -57,6 +61,7 @@ bool aether_wayland_has_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_ext_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx* ctx);
+bool aether_wayland_has_keyboard_shortcuts_inhibit(const AetherWaylandCtx* ctx);
 
 // Multi-monitor query: real compositor-reported layout, not a guess.
 //
@@ -205,6 +210,15 @@ typedef void (*aether_relative_motion_callback)(double dx, double dy, void *user
 bool aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx *ctx,
     aether_relative_motion_callback motion_cb, void *user_data);
 void aether_edge_capture_unlock_pointer(struct edge_capture *ec);
+
+/* Inhibit compositor shortcuts on this capture surface, or drop that
+ * inhibitor. Only while the pointer is captured: the host's own Meta
+ * shortcuts must keep working when control is local.
+ * Returns 1 if an inhibitor was created, 2 if one was destroyed,
+ * 0 if nothing changed, -1 if asked to inhibit and the compositor has
+ * no manager (or the request could not be sent). */
+int aether_edge_capture_set_shortcuts_inhibited(struct edge_capture *ec,
+    AetherWaylandCtx *ctx, bool inhibited);
 bool aether_edge_capture_is_locked(const struct edge_capture *ec);
 bool aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec);
 

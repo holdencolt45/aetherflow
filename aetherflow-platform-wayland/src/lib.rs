@@ -22,7 +22,10 @@
 //!   also locks the physical cursor (`zwp_pointer_constraints_v1`) and
 //!   streams `CaptureEvent::Motion` deltas via `zwp_relative_pointer_v1` --
 //!   this is what lets AetherFlow keep forwarding mouse movement past the
-//!   physical screen edge instead of just detecting the crossing. Verified
+//!   physical screen edge instead of just detecting the crossing. While the
+//!   pointer is captured, compositor keyboard shortcuts are inhibited on
+//!   that surface (`zwp_keyboard_shortcuts_inhibit_manager_v1`) and the
+//!   inhibitor is destroyed when control returns. Verified
 //!   live end-to-end: a `WaylandInjector` on a *separate* Wayland
 //!   connection driving the real cursor down to the anchored edge produces
 //!   `CaptureEvent::Enter`, then injected motion while locked produces a
@@ -124,6 +127,7 @@ extern "C" {
     fn aether_wayland_has_virtual_keyboard(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_layer_shell(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_pointer_constraints(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_keyboard_shortcuts_inhibit(ctx: *const CtxOpaque) -> bool;
 
     // Multi-monitor query: real compositor-reported layout via
     // wl_output + zxdg_output_v1 (see AetherMonitorInfo below), captured
@@ -208,6 +212,11 @@ extern "C" {
         user_data: *mut c_void,
     ) -> bool;
     fn aether_edge_capture_unlock_pointer(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_set_shortcuts_inhibited(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        inhibited: bool,
+    ) -> i32;
     fn aether_edge_capture_has_keyboard_focus(ec: *const EdgeCaptureOpaque) -> bool;
     // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
     // needed on the Rust side -- lock/unlock calls are driven entirely by
@@ -1078,6 +1087,23 @@ mod capture {
     #[cfg(not(target_os = "linux"))]
     fn prime_pointer_activation() {}
 
+    /// Create or destroy the shortcut inhibitor. Logs the transition the
+    /// service log is checked for. A missing manager is logged once at
+    /// capture-thread start, not on every edge cross.
+    fn set_shortcut_inhibit(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, inhibited: bool) {
+        if ec.is_null() {
+            return;
+        }
+        let rc = unsafe { aether_edge_capture_set_shortcuts_inhibited(ec, ctx, inhibited) };
+        if rc == 1 {
+            info!("shortcuts inhibitor created");
+        } else if rc == 2 {
+            info!("shortcuts inhibitor destroyed");
+        } else if rc < 0 && unsafe { aether_wayland_has_keyboard_shortcuts_inhibit(ctx) } {
+            warn!("shortcuts inhibitor was not created");
+        }
+    }
+
     extern "C" fn edge_capture_trampoline(entered: bool, edge: i32, user_data: *mut c_void) {
         // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
         // in WaylandCapture::start, valid for the capture's lifetime (freed in
@@ -1148,6 +1174,10 @@ mod capture {
                 warn!("WaylandCapture: failed to lock pointer on Enter — not marking captured");
                 None
             } else {
+                // Only while captured. KWin otherwise treats Meta as its
+                // own shortcut, opens the launcher, and the pointer leave
+                // that follows ends the capture before Meta-up is sent.
+                set_shortcut_inhibit(ec, cb_ctx.ctx, true);
                 // Pick the target monitor using the crossed edge's direction
                 // (see monitor_at_edge doc comment for the current
                 // virtual-desktop-edge-level precision limitation).
@@ -1192,6 +1222,7 @@ mod capture {
                 })
             }
         } else {
+            set_shortcut_inhibit(ec, cb_ctx.ctx, false);
             unsafe { aether_edge_capture_unlock_pointer(ec) };
 
             // Clear captured state so motion/button/key trampolines stop
@@ -1421,6 +1452,12 @@ mod capture {
                     init_primer_device();
                 }
 
+                if unsafe { aether_wayland_has_keyboard_shortcuts_inhibit(ctx) } {
+                    info!("compositor advertised zwp_keyboard_shortcuts_inhibit_manager_v1");
+                } else {
+                    warn!("compositor did not advertise zwp_keyboard_shortcuts_inhibit_manager_v1; host keyboard shortcuts stay active during capture");
+                }
+
                 let layout = VirtualDesktopLayout::build(ctx);
                 for m in &layout.monitors {
                     info!(
@@ -1551,6 +1588,7 @@ mod capture {
                         // the pointer and put it back on our capture edge.
                         let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
                         unsafe {
+                            set_shortcut_inhibit(ecs[configured_edge_id as usize], ctx, false);
                             aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
                         }
                         cb_ctx.state.lock().unwrap().entered = false;
@@ -1566,6 +1604,7 @@ mod capture {
                 // Cleanup.
                 for &ec in &ecs {
                     unsafe {
+                        set_shortcut_inhibit(ec, ctx, false);
                         aether_edge_capture_unlock_pointer(ec);
                         aether_edge_capture_destroy(ec);
                     }
