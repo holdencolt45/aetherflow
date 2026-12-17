@@ -47,6 +47,7 @@
 #include "protocol-ls-client.h"
 #include "protocol-pc-client.h"
 #include "protocol-rp-client.h"
+#include "protocol-ksi-client.h"
 // Include core wayland-client
 #include <wayland-client.h>
 
@@ -86,6 +87,10 @@ struct edge_capture {
     /* Callback fired on enter/leave */
     aether_edge_capture_callback callback;
     void *callback_user_data;
+    /* Compositor took the lock or the strip (screen lock, closed layer
+     * surface, inhibitor revoked after it had been active). */
+    aether_capture_lost_callback lost_cb;
+    void *lost_user_data;
 
     /* Which edge (enum aether_edge) this instance was started for -- set
      * in aether_edge_capture_start(), passed back on every Enter/Leave
@@ -93,8 +98,17 @@ struct edge_capture {
      * of guessing. */
     int edge;
 
-    /* Monitor this strip is pinned to (NULL = compositor's choice). */
+    /* Monitor this strip is pinned to (NULL = compositor's choice).
+     * output_id is the wl_output global name so a re-arm can look the
+     * output up again after a hotplug; the wl_output pointer itself is
+     * dangling once the registry removes that output. */
     struct wl_output *output;
+    uint32_t output_id;
+    /* Set when the compositor sends zwlr_layer_surface_v1.closed (KWin
+     * does this for non-overlay layer surfaces when the screen locker
+     * starts, and when the output goes away). The strip is gone until
+     * aether_edge_capture_rearm() creates a fresh wl_surface. */
+    bool strip_closed;
 
     /* Surface-local position of the last real pointer enter, and the
      * strip's configured size -- lets the caller work out how far along
@@ -115,6 +129,15 @@ struct edge_capture {
     /* KWin only activates the pointer lock while this surface holds
      * keyboard focus -- see aether_edge_capture_has_keyboard_focus(). */
     bool kbd_focus;
+
+    /* Compositor keyboard-shortcut inhibitor. Non-NULL only while the
+     * pointer is captured. Destroyed on return, disconnect, and shutdown
+     * so Meta on the host desktop keeps opening the launcher. */
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
+    /* True only after the compositor's `active` event. The first event
+     * is often `inactive` (surface not focused yet); that one must not
+     * be treated as the compositor revoking a grant it never made. */
+    bool inhibitor_active;
 
     /* User data cookie */
     void *user_data;
@@ -154,6 +177,7 @@ aether_edge_capture_destroy(struct edge_capture *ec)
 {
     if (!ec) return;
 
+    if (ec->inhibitor) zwp_keyboard_shortcuts_inhibitor_v1_destroy(ec->inhibitor);
     if (ec->relative_pointer) zwp_relative_pointer_v1_destroy(ec->relative_pointer);
     if (ec->locked_pointer) zwp_locked_pointer_v1_destroy(ec->locked_pointer);
     if (ec->keyboard) wl_keyboard_destroy(ec->keyboard);
@@ -170,6 +194,8 @@ static void handle_layer_surface_configure(void *data,
     uint32_t serial, uint32_t width, uint32_t height);
 static void handle_layer_surface_closed(void *data,
     struct zwlr_layer_surface_v1 *surface);
+static void drop_capture_objects(struct edge_capture *ec);
+static bool arm_strip(struct edge_capture *ec, AetherWaylandCtx *ctx, uint32_t output_id);
 
 /* ——————————————————————————————————————————————————————— */
 /* Layer surface create                                                          */
@@ -290,12 +316,35 @@ handle_layer_surface_closed(void *data,
     struct zwlr_layer_surface_v1 *surface)
 {
     struct edge_capture *ec = data;
-    (void)ec;
     (void)surface;
+    if (!ec) return;
 
-    /* Layer surface was closed by the compositor */
-    if (ec) {
+    /* KWin sends `closed` for layer-shell surfaces that are not the lock
+     * screen when kscreenlocker starts, and compositors send it when the
+     * output the surface was on goes away. The object is inert: it must be
+     * destroyed, and a new wl_surface is required to map the strip again
+     * (get_layer_surface on a wl_surface that already has a committed
+     * buffer is a protocol error). Nulling the pointer and keeping the
+     * dead surface is why the edge never captured again after a lock. */
+    ec->strip_closed = true;
+    ec->pointer_entered = false;
+    ec->kbd_focus = false;
+
+    /* Notify while the lock and inhibitor still exist so the caller can
+     * drop them through the normal helpers (and log once). Must not
+     * round-trip or re-arm from that callback: we are inside dispatch. */
+    if (ec->lost_cb)
+        ec->lost_cb(AETHER_CAPTURE_LOST_LAYER_CLOSED, ec->edge, ec->lost_user_data);
+
+    drop_capture_objects(ec);
+
+    if (ec->layer_surface) {
+        zwlr_layer_surface_v1_destroy(ec->layer_surface);
         ec->layer_surface = NULL;
+    }
+    if (ec->surface) {
+        wl_surface_destroy(ec->surface);
+        ec->surface = NULL;
     }
 }
 
@@ -457,27 +506,27 @@ static const struct wl_pointer_listener pointer_listener = {
     .frame = handle_pointer_frame,
 };
 
-bool
-aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
-    enum aether_edge edge, uint32_t output_id,
-    aether_edge_capture_callback callback, void *user_data)
+/* Map a fresh layer-shell strip. Destroys any previous surface first:
+ * the protocol rejects get_layer_surface on a wl_surface that already
+ * has a committed buffer, which is exactly the state `closed` leaves
+ * us in. Does not touch the seat pointer/keyboard or round-trip. */
+static bool
+arm_strip(struct edge_capture *ec, AetherWaylandCtx *ctx, uint32_t output_id)
 {
-    if (!ec || !ctx) return false;
-    if (!ctx->compositor || !ctx->layer_shell || !ctx->seat) return false;
+    if (!ec || !ctx || !ctx->compositor || !ec->layer_shell) return false;
 
-    ec->edge = (int)edge;
-    ec->output = aether_wayland_output_by_id(ctx, output_id);
-    ec->layer_shell = ctx->layer_shell;
-    ec->shm = ctx->shm;
-
-    ec->surface = wl_compositor_create_surface(ctx->compositor);
-    if (!ec->surface) return false;
-
-    if (!aether_edge_capture_attach_layer(ec, ec->surface)) {
+    if (ec->layer_surface) {
+        zwlr_layer_surface_v1_destroy(ec->layer_surface);
+        ec->layer_surface = NULL;
+    }
+    if (ec->surface) {
         wl_surface_destroy(ec->surface);
         ec->surface = NULL;
-        return false;
     }
+    ec->pointer_entered = false;
+    ec->kbd_focus = false;
+    ec->surf_w = 0;
+    ec->surf_h = 0;
 
     /* Thickness of the strip, perpendicular to the edge it's anchored to.
      * A 1px strip (the original value) loses the race against real cursor
@@ -495,7 +544,7 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
 
     uint32_t anchor;
     uint32_t width = 0, height = 0;
-    switch (edge) {
+    switch ((enum aether_edge)ec->edge) {
     case AETHER_EDGE_TOP:    anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
@@ -513,6 +562,17 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
                                      | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
                               width = STRIP_THICKNESS; break;
     default: return false;
+    }
+
+    ec->output_id = output_id;
+    ec->output = aether_wayland_output_by_id(ctx, output_id);
+    ec->surface = wl_compositor_create_surface(ctx->compositor);
+    if (!ec->surface) return false;
+
+    if (!aether_edge_capture_attach_layer(ec, ec->surface)) {
+        wl_surface_destroy(ec->surface);
+        ec->surface = NULL;
+        return false;
     }
 
     zwlr_layer_surface_v1_set_anchor(ec->layer_surface, anchor);
@@ -536,16 +596,70 @@ aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
     zwlr_layer_surface_v1_set_keyboard_interactivity(ec->layer_surface,
         ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
     wl_surface_commit(ec->surface);
-    wl_display_roundtrip(ctx->display);
+    ec->strip_closed = false;
+    return true;
+}
 
-    ec->pointer = wl_seat_get_pointer(ctx->seat);
-    if (!ec->pointer) return false;
+bool
+aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    enum aether_edge edge, uint32_t output_id,
+    aether_edge_capture_callback callback, void *user_data)
+{
+    if (!ec || !ctx) return false;
+    if (!ctx->compositor || !ctx->layer_shell || !ctx->seat) return false;
 
+    ec->edge = (int)edge;
+    ec->layer_shell = ctx->layer_shell;
+    ec->shm = ctx->shm;
     ec->callback = callback;
     ec->callback_user_data = user_data;
-    wl_pointer_add_listener(ec->pointer, &pointer_listener, ec);
+
+    if (!arm_strip(ec, ctx, output_id)) return false;
+
+    wl_display_roundtrip(ctx->display);
+
+    /* A close during that round-trip (screen already locked) destroyed
+     * the surface. Still bind the pointer so a later re-arm receives
+     * enter/leave; the caller retries the strip. */
+    if (!ec->pointer) {
+        ec->pointer = wl_seat_get_pointer(ctx->seat);
+        if (!ec->pointer) return false;
+        wl_pointer_add_listener(ec->pointer, &pointer_listener, ec);
+    }
 
     return true;
+}
+
+void
+aether_edge_capture_set_lost_callback(struct edge_capture *ec,
+    aether_capture_lost_callback callback, void *user_data)
+{
+    if (!ec) return;
+    ec->lost_cb = callback;
+    ec->lost_user_data = user_data;
+}
+
+bool
+aether_edge_capture_strip_closed(const struct edge_capture *ec)
+{
+    return ec && ec->strip_closed;
+}
+
+bool
+aether_edge_capture_rearm(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    uint32_t output_id)
+{
+    if (!ec || !ctx || !ctx->compositor || !ctx->layer_shell) return false;
+    ec->layer_shell = ctx->layer_shell;
+    ec->shm = ctx->shm;
+    /* The previous lock named the old wl_surface. Drop it before the
+     * new strip exists so a oneshot `unlocked` cannot relock the corpse. */
+    drop_capture_objects(ec);
+    if (!arm_strip(ec, ctx, output_id)) return false;
+    /* If the locker is still up, KWin closes this surface before the
+     * round-trip returns and strip_closed is true again. */
+    if (ctx->display) wl_display_roundtrip(ctx->display);
+    return ec->layer_surface != NULL && !ec->strip_closed;
 }
 
 void
@@ -701,6 +815,31 @@ static const struct zwp_relative_pointer_v1_listener relative_pointer_listener =
  * handle_unlocked can call it. */
 static bool relock(struct edge_capture *ec);
 
+/* Drop the pointer lock and the shortcut inhibitor. Safe to call when
+ * either was already destroyed (a Leave, or the lost callback). */
+static void
+drop_capture_objects(struct edge_capture *ec)
+{
+    if (!ec) return;
+    if (ec->relative_pointer) {
+        zwp_relative_pointer_v1_destroy(ec->relative_pointer);
+        ec->relative_pointer = NULL;
+    }
+    if (ec->locked_pointer) {
+        zwp_locked_pointer_v1_destroy(ec->locked_pointer);
+        ec->locked_pointer = NULL;
+    }
+    if (ec->inhibitor) {
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(ec->inhibitor);
+        ec->inhibitor = NULL;
+    }
+    ec->inhibitor_active = false;
+    ec->lock_active = false;
+    ec->motion_cb = NULL;
+    ec->motion_user_data = NULL;
+    ec->lock_ctx = NULL;
+}
+
 static void
 handle_locked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
 {
@@ -731,13 +870,20 @@ handle_unlocked(void *data, struct zwp_locked_pointer_v1 *locked_pointer)
 
     /* motion_cb is only non-NULL while we're supposed to be capturing --
      * aether_edge_capture_unlock_pointer() (a real Leave) clears it before
-     * this event could fire for that case. So a non-NULL motion_cb here
-     * means the compositor dropped an ONESHOT lock we still need, and this
-     * re-locks immediately rather than leaving the real cursor loose on
-     * the host screen mid-capture. */
-    if (ec->motion_cb) {
-        relock(ec);
-    }
+     * this event could fire for that case, and destroying the proxy drops
+     * the queued `unlocked`. A non-NULL motion_cb here means the compositor
+     * dropped an ONESHOT lock we still need. Re-lock when the strip is
+     * still mapped (ordinary KWin oneshot hiccup). If the strip is gone
+     * or the new lock cannot be created (screen locker), give capture up
+     * so the edge can arm again instead of staying "locked" with no lock. */
+    if (!ec->motion_cb) return;
+    if (!ec->strip_closed && ec->surface && ec->layer_surface && relock(ec))
+        return;
+    if (ec->lost_cb)
+        ec->lost_cb(AETHER_CAPTURE_LOST_LOCK, ec->edge, ec->lost_user_data);
+    /* Do not relock on a later event: capture is over until the next enter. */
+    ec->motion_cb = NULL;
+    ec->motion_user_data = NULL;
 }
 
 static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
@@ -875,6 +1021,66 @@ bool
 aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec)
 {
     return ec && ec->kbd_focus;
+}
+
+static void
+handle_inhibitor_active(void *data, struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor)
+{
+    (void)inhibitor;
+    struct edge_capture *ec = data;
+    if (!ec) return;
+    ec->inhibitor_active = true;
+}
+
+static void
+handle_inhibitor_inactive(void *data, struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor)
+{
+    struct edge_capture *ec = data;
+    if (!ec || inhibitor != ec->inhibitor) return;
+    /* KWin sends `inactive` as soon as the inhibitor is created, then
+     * `active` once this surface is allowed to take shortcuts. Only an
+     * active→inactive edge while the pointer is still captured is the
+     * compositor taking control back (the screen locker does this). */
+    bool was_active = ec->inhibitor_active;
+    ec->inhibitor_active = false;
+    if (!was_active || !ec->motion_cb || !ec->lost_cb) return;
+    ec->lost_cb(AETHER_CAPTURE_LOST_INHIBITOR, ec->edge, ec->lost_user_data);
+    ec->motion_cb = NULL;
+    ec->motion_user_data = NULL;
+}
+
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener inhibitor_listener = {
+    .active = handle_inhibitor_active,
+    .inactive = handle_inhibitor_inactive,
+};
+
+int
+aether_edge_capture_set_shortcuts_inhibited(struct edge_capture *ec,
+    AetherWaylandCtx *ctx, bool inhibited)
+{
+    if (!ec) return 0;
+
+    if (!inhibited) {
+        if (!ec->inhibitor) return 0;
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(ec->inhibitor);
+        ec->inhibitor = NULL;
+        ec->inhibitor_active = false;
+        if (ctx && ctx->display) wl_display_flush(ctx->display);
+        return 2;
+    }
+
+    if (ec->inhibitor) return 0;
+    if (!ctx || !ctx->shortcuts_inhibit_mgr || !ctx->seat || !ec->surface) return -1;
+
+    ec->inhibitor = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(
+        ctx->shortcuts_inhibit_mgr, ec->surface, ctx->seat);
+    if (!ec->inhibitor) return -1;
+    ec->inhibitor_active = false;
+
+    zwp_keyboard_shortcuts_inhibitor_v1_add_listener(
+        ec->inhibitor, &inhibitor_listener, ec);
+    if (ctx->display) wl_display_flush(ctx->display);
+    return 1;
 }
 
 /* ——————————————————————————————————————————————————————— */

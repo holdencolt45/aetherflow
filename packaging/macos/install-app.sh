@@ -19,11 +19,12 @@ cp "$bin" "$app/Contents/MacOS/aetherflow-gui"
 # NSPasteboard helper; without it image copies never leave the Mac.
 cp "$tool" "$app/Contents/MacOS/clipboard-tool"
 chmod +x "$app/Contents/MacOS/aetherflow-gui" "$app/Contents/MacOS/clipboard-tool"
-# The background service is a second, nested app: background-only
-# (LSUIElement) with its own bundle id. As the same bundle as the window,
-# macOS gave the service a blank Dock tile that bounced and could be quit from
-# the Dock. It needs its own Accessibility and Input Monitoring grants
-# ("AetherFlow Service" in System Settings > Privacy & Security).
+# The nested helper is still built (background-only, its own bundle id).
+# The LaunchAgent does not run it. Local Network privacy is per bundle id,
+# and that helper was blocked from the LAN ("No route to host") while the
+# main app was allowed. service.rs points the agent at this binary with
+# --service. That process sets an accessory activation policy, so it does
+# not keep a Dock tile.
 helper="$app/Contents/Library/LoginItems/AetherFlow Service.app"
 rm -rf "$helper"
 mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"

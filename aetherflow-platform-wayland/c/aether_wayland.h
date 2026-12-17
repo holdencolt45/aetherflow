@@ -27,6 +27,10 @@ struct AetherWaylandCtx {
     void *ext_data_control_mgr;
     struct zwp_relative_pointer_manager_v1 *relative_pointer_mgr;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
+    /* NULL when the compositor does not advertise it. Used only while the
+     * pointer is captured, so the host's own Meta shortcuts keep working
+     * the rest of the time. */
+    struct zwp_keyboard_shortcuts_inhibit_manager_v1 *shortcuts_inhibit_mgr;
 
     /* Monitor tracking (wl_output + zxdg_output_v1). Populated during the
      * registry roundtrips in aether_wayland_connect() and kept in a fixed
@@ -38,6 +42,10 @@ struct AetherWaylandCtx {
     struct AetherOutputEntry **outputs;
     int output_count;
     int output_capacity;
+    /* Incremented when an output is added, removed, or its geometry
+     * actually changes. Capture compares this so a modeset or hotplug
+     * re-pins the edge strip. Not bumped for repeated identical events. */
+    uint32_t output_epoch;
 };
 
 typedef struct AetherWaylandCtx AetherWaylandCtx;
@@ -57,6 +65,7 @@ bool aether_wayland_has_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_ext_data_control(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_relative_pointer(const AetherWaylandCtx* ctx);
 bool aether_wayland_has_xdg_output(const AetherWaylandCtx* ctx);
+bool aether_wayland_has_keyboard_shortcuts_inhibit(const AetherWaylandCtx* ctx);
 
 // Multi-monitor query: real compositor-reported layout, not a guess.
 //
@@ -82,6 +91,9 @@ struct AetherMonitorInfo {
 // needed.
 int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,
     struct AetherMonitorInfo *out, int max_monitors);
+
+// See AetherWaylandCtx.output_epoch. 0 if ctx is NULL.
+uint32_t aether_wayland_output_epoch(const AetherWaylandCtx *ctx);
 
 
 // Virtual pointer
@@ -127,6 +139,15 @@ enum aether_edge {
 // instead of guessing. Always the same value on Enter and its matching
 // Leave, since it identifies which strip fired, not a runtime direction.
 typedef void (*aether_edge_capture_callback)(bool entered, int edge, void *user_data);
+
+/* Why a live capture was dropped by the compositor, not by our own
+ * Leave / release path. */
+enum aether_capture_lost_reason {
+    AETHER_CAPTURE_LOST_LAYER_CLOSED = 1,
+    AETHER_CAPTURE_LOST_LOCK = 2,
+    AETHER_CAPTURE_LOST_INHIBITOR = 3,
+};
+typedef void (*aether_capture_lost_callback)(int reason, int edge, void *user_data);
 typedef void (*aether_button_callback)(uint32_t button, bool pressed, void *user_data);
 typedef void (*aether_axis_callback)(double dx, double dy, void *user_data);
 typedef void (*aether_key_callback)(uint32_t key, bool pressed, void *user_data);
@@ -156,6 +177,24 @@ struct zwp_pointer_constraints_v1 *aether_edge_capture_get_pointer_constraints(c
 bool aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
     enum aether_edge edge, uint32_t output_id,
     aether_edge_capture_callback callback, void *user_data);
+
+/* Fired from the Wayland dispatch thread when the compositor drops the
+ * strip or a lock we could not reacquire. `reason` is an
+ * aether_capture_lost_reason. May run inside a protocol event; the
+ * callback must not dispatch the display or re-arm the strip itself. */
+void aether_edge_capture_set_lost_callback(struct edge_capture *ec,
+    aether_capture_lost_callback callback, void *user_data);
+
+/* True after zwlr_layer_surface_v1.closed until a re-arm sticks. */
+bool aether_edge_capture_strip_closed(const struct edge_capture *ec);
+
+/* Destroy the current layer surface (if any) and create a fresh one on
+ * `output_id` (0 = compositor chooses). Round-trips so a compositor that
+ * immediately closes the new surface (screen still locked) is visible to
+ * the caller via aether_edge_capture_strip_closed(). The seat pointer and
+ * keyboard listeners are left in place. */
+bool aether_edge_capture_rearm(struct edge_capture *ec, AetherWaylandCtx *ctx,
+    uint32_t output_id);
 
 // Looks up the wl_output for a global name (NULL if unknown or id == 0).
 struct wl_output *aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id);
@@ -205,6 +244,15 @@ typedef void (*aether_relative_motion_callback)(double dx, double dy, void *user
 bool aether_edge_capture_lock_pointer(struct edge_capture *ec, AetherWaylandCtx *ctx,
     aether_relative_motion_callback motion_cb, void *user_data);
 void aether_edge_capture_unlock_pointer(struct edge_capture *ec);
+
+/* Inhibit compositor shortcuts on this capture surface, or drop that
+ * inhibitor. Only while the pointer is captured: the host's own Meta
+ * shortcuts must keep working when control is local.
+ * Returns 1 if an inhibitor was created, 2 if one was destroyed,
+ * 0 if nothing changed, -1 if asked to inhibit and the compositor has
+ * no manager (or the request could not be sent). */
+int aether_edge_capture_set_shortcuts_inhibited(struct edge_capture *ec,
+    AetherWaylandCtx *ctx, bool inhibited);
 bool aether_edge_capture_is_locked(const struct edge_capture *ec);
 bool aether_edge_capture_has_keyboard_focus(const struct edge_capture *ec);
 

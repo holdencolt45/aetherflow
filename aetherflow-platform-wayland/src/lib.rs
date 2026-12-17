@@ -22,7 +22,14 @@
 //!   also locks the physical cursor (`zwp_pointer_constraints_v1`) and
 //!   streams `CaptureEvent::Motion` deltas via `zwp_relative_pointer_v1` --
 //!   this is what lets AetherFlow keep forwarding mouse movement past the
-//!   physical screen edge instead of just detecting the crossing. Verified
+//!   physical screen edge instead of just detecting the crossing. While the
+//!   pointer is captured, compositor keyboard shortcuts are inhibited on
+//!   that surface (`zwp_keyboard_shortcuts_inhibit_manager_v1`) and the
+//!   inhibitor is destroyed when control returns. If the compositor then
+//!   closes that surface (KWin does this when the screen locker starts),
+//!   drops the pointer lock for good, or changes outputs, capture returns
+//!   to the uncaptured state and a fresh layer-shell strip is created.
+//!   Verified
 //!   live end-to-end: a `WaylandInjector` on a *separate* Wayland
 //!   connection driving the real cursor down to the anchored edge produces
 //!   `CaptureEvent::Enter`, then injected motion while locked produces a
@@ -124,6 +131,7 @@ extern "C" {
     fn aether_wayland_has_virtual_keyboard(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_layer_shell(ctx: *const CtxOpaque) -> bool;
     fn aether_wayland_has_pointer_constraints(ctx: *const CtxOpaque) -> bool;
+    fn aether_wayland_has_keyboard_shortcuts_inhibit(ctx: *const CtxOpaque) -> bool;
 
     // Multi-monitor query: real compositor-reported layout via
     // wl_output + zxdg_output_v1 (see AetherMonitorInfo below), captured
@@ -133,6 +141,7 @@ extern "C" {
         out: *mut AetherMonitorInfoRaw,
         max_monitors: i32,
     ) -> i32;
+    fn aether_wayland_output_epoch(ctx: *const CtxOpaque) -> u32;
 
     fn aether_pointer_create(ctx: *mut CtxOpaque) -> *mut PointerOpaque;
     fn aether_pointer_destroy(ptr: *mut PointerOpaque);
@@ -208,11 +217,28 @@ extern "C" {
         user_data: *mut c_void,
     ) -> bool;
     fn aether_edge_capture_unlock_pointer(ec: *mut EdgeCaptureOpaque);
+    fn aether_edge_capture_set_shortcuts_inhibited(
+        ec: *mut EdgeCaptureOpaque,
+        ctx: *mut CtxOpaque,
+        inhibited: bool,
+    ) -> i32;
     fn aether_edge_capture_has_keyboard_focus(ec: *const EdgeCaptureOpaque) -> bool;
+    fn aether_edge_capture_set_lost_callback(
+        ec: *mut EdgeCaptureOpaque,
+        callback: extern "C" fn(i32, i32, *mut c_void),
+        user_data: *mut c_void,
+    );
+    fn aether_edge_capture_strip_closed(ec: *const EdgeCaptureOpaque) -> bool;
+    fn aether_edge_capture_rearm(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, output_id: u32) -> bool;
     // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
     // needed on the Rust side -- lock/unlock calls are driven entirely by
     // the Enter/Leave trampoline, which doesn't need to query lock state.
 }
+
+/// Matches `enum aether_capture_lost_reason` in aether_wayland.h.
+const AETHER_CAPTURE_LOST_LAYER_CLOSED: i32 = 1;
+const AETHER_CAPTURE_LOST_LOCK: i32 = 2;
+const AETHER_CAPTURE_LOST_INHIBITOR: i32 = 3;
 
 /// Debug/smoke-test helper: connects, queries real monitor geometry via
 /// aether_wayland_get_monitors(), disconnects, and returns it in a form
@@ -852,13 +878,10 @@ mod capture {
     }
 
     impl VirtualDesktopLayout {
-        /// Builds the virtual desktop layout from all connected monitors by
-        /// querying the real compositor via wl_output + zxdg_output_v1
-        /// (aether_wayland_get_monitors(), see connection.c). Falls back to
-        /// a single synthetic 1920x1080 monitor only if the query returns
-        /// nothing (e.g. called before aether_wayland_connect() finished,
-        /// or a compositor that somehow announces zero outputs).
-        pub fn build(ctx: *const CtxOpaque) -> Self {
+        /// Query compositor outputs. `loud` logs the layout line the service
+        /// log is checked for; re-arm polls call this with `loud == false`
+        /// so a retry loop does not flood the log.
+        fn from_ctx(ctx: *const CtxOpaque, loud: bool) -> Self {
             const MAX_MONITORS: usize = 16;
             let mut raw: [AetherMonitorInfoRaw; MAX_MONITORS] = unsafe { std::mem::zeroed() };
 
@@ -867,7 +890,9 @@ mod capture {
             };
 
             if count <= 0 {
-                warn!(count, "aether_wayland_get_monitors returned no monitors -- using single-monitor fallback");
+                if loud {
+                    warn!(count, "aether_wayland_get_monitors returned no monitors -- using single-monitor fallback");
+                }
                 return Self {
                     monitors: vec![MonitorGeometry {
                         id: 0,
@@ -903,8 +928,20 @@ mod capture {
                 })
                 .collect::<Vec<_>>();
 
-            info!(monitor_count = monitors.len(), "built virtual desktop layout from real compositor output geometry");
+            if loud {
+                info!(monitor_count = monitors.len(), "built virtual desktop layout from real compositor output geometry");
+            }
             Self { monitors }
+        }
+
+        /// Builds the virtual desktop layout from all connected monitors by
+        /// querying the real compositor via wl_output + zxdg_output_v1
+        /// (aether_wayland_get_monitors(), see connection.c). Falls back to
+        /// a single synthetic 1920x1080 monitor only if the query returns
+        /// nothing (e.g. called before aether_wayland_connect() finished,
+        /// or a compositor that somehow announces zero outputs).
+        pub fn build(ctx: *const CtxOpaque) -> Self {
+            Self::from_ctx(ctx, true)
         }
 
         /// Returns the center point of a monitor in virtual desktop coordinates.
@@ -956,13 +993,112 @@ mod capture {
     }
 
     // ========================================================================
+    // Capture arming state machine
+    // ========================================================================
+
+    /// Whether the edge strip is up and whether the pointer is captured.
+    /// `Disarmed` means the compositor closed the strip (or the output
+    /// moved) and a fresh layer surface has to be created before the next
+    /// crossing can capture.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ArmPhase {
+        Armed,
+        Captured,
+        Disarmed,
+    }
+
+    /// What the compositor or the peer just did.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CaptureSignal {
+        /// Pointer entered the strip. `lock_ok` is the lock_pointer request.
+        EdgeEnter { lock_ok: bool },
+        /// Pointer left the strip.
+        EdgeLeave,
+        /// ONESHOT lock dropped. `relocked` means a new lock was requested
+        /// on a strip that is still mapped, so capture continues.
+        LockDropped { relocked: bool },
+        /// zwlr_layer_surface_v1.closed.
+        LayerClosed,
+        /// Inhibitor went inactive after it had been active.
+        InhibitorInactive,
+        /// An output was added, removed, or its geometry changed.
+        OutputChanged,
+        /// Peer pushed the pointer back onto this desktop.
+        PeerRelease,
+        /// A fresh layer surface was created and the compositor kept it.
+        Rearmed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct ArmEffects {
+        send_enter: bool,
+        send_leave: bool,
+        /// Log "released pointer back to the local desktop" once for this
+        /// transition out of Captured.
+        log_release: bool,
+        rearm: bool,
+    }
+
+    /// One capture episode sends Leave once. A oneshot unlock that relocks
+    /// stays Captured. Closing the strip, failing to relock, an inhibitor
+    /// revoke, or an output change while captured all return to uncaptured
+    /// and (when the strip itself is gone or the pin is stale) ask for a
+    /// new layer surface.
+    fn step_capture(phase: ArmPhase, signal: CaptureSignal) -> (ArmPhase, ArmEffects) {
+        let none = ArmEffects::default();
+        match (phase, signal) {
+            (ArmPhase::Armed, CaptureSignal::EdgeEnter { lock_ok: true }) => (
+                ArmPhase::Captured,
+                ArmEffects { send_enter: true, ..none },
+            ),
+            (ArmPhase::Captured, CaptureSignal::EdgeLeave)
+            | (ArmPhase::Captured, CaptureSignal::LockDropped { relocked: false })
+            | (ArmPhase::Captured, CaptureSignal::InhibitorInactive) => (
+                ArmPhase::Armed,
+                ArmEffects { send_leave: true, log_release: true, ..none },
+            ),
+            (ArmPhase::Captured, CaptureSignal::LockDropped { relocked: true }) => {
+                (ArmPhase::Captured, none)
+            }
+            (ArmPhase::Captured, CaptureSignal::PeerRelease) => (
+                ArmPhase::Armed,
+                ArmEffects { log_release: true, ..none },
+            ),
+            (ArmPhase::Captured, CaptureSignal::LayerClosed)
+            | (ArmPhase::Captured, CaptureSignal::OutputChanged) => (
+                ArmPhase::Disarmed,
+                ArmEffects {
+                    send_leave: true,
+                    log_release: true,
+                    rearm: true,
+                    ..none
+                },
+            ),
+            (ArmPhase::Armed, CaptureSignal::LayerClosed)
+            | (ArmPhase::Armed, CaptureSignal::OutputChanged)
+            | (ArmPhase::Disarmed, CaptureSignal::LayerClosed)
+            | (ArmPhase::Disarmed, CaptureSignal::OutputChanged) => {
+                (ArmPhase::Disarmed, ArmEffects { rearm: true, ..none })
+            }
+            (ArmPhase::Disarmed, CaptureSignal::Rearmed) => (ArmPhase::Armed, none),
+            _ => (phase, none),
+        }
+    }
+
+    // ========================================================================
     // Capture State
     // ========================================================================
 
     /// Capture state — tracks whether we're currently in "captured" mode.
     #[derive(Debug)]
     struct CaptureState {
-        entered: bool,
+        phase: ArmPhase,
+        /// Set when the strip must be created again. Cleared once a re-arm
+        /// survives the compositor's round-trip.
+        rearm_needed: bool,
+        /// along_bp from the enter that started this episode, so a
+        /// compositor-initiated release logs the same field as a peer return.
+        last_along_bp: i32,
         warp_x: f64,  // Warp center X (monitor center when entered)
         warp_y: f64,  // Warp center Y
         last_x: i32,  // Last reported cursor X (for delta calculation)
@@ -985,7 +1121,9 @@ mod capture {
     impl Default for CaptureState {
         fn default() -> Self {
             Self {
-                entered: false,
+                phase: ArmPhase::Armed,
+                rearm_needed: false,
+                last_along_bp: 5_000,
                 warp_x: 0.0,
                 warp_y: 0.0,
                 last_x: 0,
@@ -1008,6 +1146,10 @@ mod capture {
     /// <1ms; 150ms is a generous margin without meaningfully delaying real
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// While the screen locker is up, KWin closes every new strip. Retry
+    /// slowly until a surface survives, then the next edge crossing captures.
+    const REARM_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 
     const BTN_LEFT: u32 = 0x110;
 
@@ -1078,6 +1220,87 @@ mod capture {
     #[cfg(not(target_os = "linux"))]
     fn prime_pointer_activation() {}
 
+    /// Create or destroy the shortcut inhibitor. Logs the transition the
+    /// service log is checked for. A missing manager is logged once at
+    /// capture-thread start, not on every edge cross.
+    fn set_shortcut_inhibit(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, inhibited: bool) {
+        if ec.is_null() {
+            return;
+        }
+        let rc = unsafe { aether_edge_capture_set_shortcuts_inhibited(ec, ctx, inhibited) };
+        if rc == 1 {
+            info!("shortcuts inhibitor created");
+        } else if rc == 2 {
+            info!("shortcuts inhibitor destroyed");
+        } else if rc < 0 && unsafe { aether_wayland_has_keyboard_shortcuts_inhibit(ctx) } {
+            warn!("shortcuts inhibitor was not created");
+        }
+    }
+
+    /// Leave the captured state: drop the inhibitor and the pointer lock,
+    /// and when this transition is the one that ends the episode, log the
+    /// release and send Leave once.
+    fn apply_uncapture(
+        cb_ctx: &CaptureCallbackCtx,
+        ec: *mut EdgeCaptureOpaque,
+        effects: ArmEffects,
+        along_bp: i32,
+    ) {
+        if !effects.send_leave && !effects.log_release {
+            return;
+        }
+        set_shortcut_inhibit(ec, cb_ctx.ctx, false);
+        unsafe { aether_edge_capture_unlock_pointer(ec) };
+        if effects.log_release {
+            info!(along_bp, "released pointer back to the local desktop");
+        }
+        if effects.send_leave {
+            let _ = cb_ctx.tx.send(CaptureEvent::Leave);
+        }
+    }
+
+    fn output_id_for_edge(ctx: *mut CtxOpaque, edge_id: i32) -> u32 {
+        let layout = VirtualDesktopLayout::from_ctx(ctx, false);
+        layout
+            .monitors
+            .get(layout.monitor_at_edge(edge_id))
+            .map(|m| m.id)
+            .unwrap_or(0)
+    }
+
+    extern "C" fn capture_lost_trampoline(reason: i32, edge: i32, user_data: *mut c_void) {
+        // SAFETY: same CaptureCallbackCtx pointer as edge_capture_trampoline.
+        // Runs on the dispatch thread, inside a Wayland event. Must not
+        // round-trip or re-arm; the dispatch loop does that.
+        let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
+        let signal = match reason {
+            AETHER_CAPTURE_LOST_LAYER_CLOSED => CaptureSignal::LayerClosed,
+            AETHER_CAPTURE_LOST_LOCK => CaptureSignal::LockDropped { relocked: false },
+            AETHER_CAPTURE_LOST_INHIBITOR => CaptureSignal::InhibitorInactive,
+            _ => return,
+        };
+        let ec = cb_ctx.ecs.get(edge as usize).copied().unwrap_or(std::ptr::null_mut());
+        let along_bp;
+        let effects;
+        let announce_rearm;
+        {
+            let mut st = cb_ctx.state.lock().unwrap();
+            along_bp = st.last_along_bp;
+            let already = st.rearm_needed;
+            let (phase, step) = step_capture(st.phase, signal);
+            st.phase = phase;
+            if step.rearm {
+                st.rearm_needed = true;
+            }
+            announce_rearm = step.rearm && !already;
+            effects = step;
+        }
+        apply_uncapture(cb_ctx, ec, effects, along_bp);
+        if announce_rearm {
+            info!("edge strip closed by compositor; will re-arm");
+        }
+    }
+
     extern "C" fn edge_capture_trampoline(entered: bool, edge: i32, user_data: *mut c_void) {
         // SAFETY: user_data is a leaked Box<CaptureCallbackCtx> pointer set up
         // in WaylandCapture::start, valid for the capture's lifetime (freed in
@@ -1093,119 +1316,140 @@ mod capture {
             return;
         }
 
-        // Build virtual desktop layout for barrier crossing detection.
-        let layout = VirtualDesktopLayout::build(cb_ctx.ctx);
-
-        // Determine which edge was crossed and send appropriate event.
         // `edge` indexes cb_ctx.ecs -- each edge has its own edge_capture
         // instance (own surface/pointer), so lock/unlock must target the
         // specific one that actually fired, not a shared instance.
         let ec = cb_ctx.ecs.get(edge as usize).copied().unwrap_or(std::ptr::null_mut());
-        let event = if entered {
-            // KWin (unlike Hyprland) was observed to never actually confirm
-            // zwp_locked_pointer_v1's 'locked' event -- and so never really
-            // freeze the cursor -- until this capture surface has received
-            // one genuine pointer click; per wlr-layer-shell's spec,
-            // on-demand keyboard focus is only granted "when the user
-            // clicks", and KWin apparently gates the pointer lock on that
-            // same click-driven activation. Live-captured logs showed every
-            // crossing losing the race against real motion until the user
-            // happened to click once, after which locks landed immediately
-            // on every later crossing. This has to fire here (real Enter),
-            // not any earlier -- it's the only point where the real cursor
-            // is confirmed to already be sitting on our own surface, so the
-            // synthetic click can't land on some other window instead.
-            // Only needed on compositors that lack the wlroots
-            // virtual-pointer protocol (the same KWin-shaped case that
-            // already needs the uinput injection fallback) -- Hyprland
-            // grants the lock without this. What KWin actually gates on is
-            // keyboard focus: the strip keeps it until the user clicks
-            // another window, so only click when it has been lost.
-            if unsafe {
-                !aether_wayland_has_virtual_pointer(cb_ctx.ctx)
-                    && !aether_edge_capture_has_keyboard_focus(ec)
-            } {
-                {
-                    let mut cap_state = cb_ctx.state.lock().unwrap();
-                    cap_state.swallow_clicks = 2;
-                    cap_state.swallow_until = Some(std::time::Instant::now() + PRIME_CLICK_WINDOW);
-                }
-                prime_pointer_activation();
+
+        if !entered {
+            let along_bp;
+            let effects;
+            {
+                let mut st = cb_ctx.state.lock().unwrap();
+                along_bp = st.last_along_bp;
+                let (phase, step) = step_capture(st.phase, CaptureSignal::EdgeLeave);
+                st.phase = phase;
+                effects = step;
             }
+            // Only the transition out of Captured sends Leave. A leave that
+            // follows a peer release or a compositor close must not send
+            // a second one.
+            apply_uncapture(cb_ctx, ec, effects, along_bp);
+            return;
+        }
 
-            // Re-lock the real cursor and start streaming relative motion.
-            let lock_ok = unsafe {
-                aether_edge_capture_lock_pointer(
-                    ec,
-                    cb_ctx.ctx,
-                    relative_motion_trampoline,
-                    user_data,
-                )
-            };
-            info!("WaylandCapture: lock_pointer request result = {lock_ok}");
+        // Already captured, or the strip was closed and is not armed yet.
+        if cb_ctx.state.lock().unwrap().phase != ArmPhase::Armed {
+            return;
+        }
 
+        // KWin (unlike Hyprland) was observed to never actually confirm
+        // zwp_locked_pointer_v1's 'locked' event -- and so never really
+        // freeze the cursor -- until this capture surface has received
+        // one genuine pointer click; per wlr-layer-shell's spec,
+        // on-demand keyboard focus is only granted "when the user
+        // clicks", and KWin apparently gates the pointer lock on that
+        // same click-driven activation. Live-captured logs showed every
+        // crossing losing the race against real motion until the user
+        // happened to click once, after which locks landed immediately
+        // on every later crossing. This has to fire here (real Enter),
+        // not any earlier -- it's the only point where the real cursor
+        // is confirmed to already be sitting on our own surface, so the
+        // synthetic click can't land on some other window instead.
+        // Only needed on compositors that lack the wlroots
+        // virtual-pointer protocol (the same KWin-shaped case that
+        // already needs the uinput injection fallback) -- Hyprland
+        // grants the lock without this. What KWin actually gates on is
+        // keyboard focus: the strip keeps it until the user clicks
+        // another window, so only click when it has been lost.
+        if unsafe {
+            !aether_wayland_has_virtual_pointer(cb_ctx.ctx)
+                && !aether_edge_capture_has_keyboard_focus(ec)
+        } {
+            {
+                let mut cap_state = cb_ctx.state.lock().unwrap();
+                cap_state.swallow_clicks = 2;
+                cap_state.swallow_until = Some(std::time::Instant::now() + PRIME_CLICK_WINDOW);
+            }
+            prime_pointer_activation();
+        }
+
+        // Re-lock the real cursor and start streaming relative motion.
+        let lock_ok = unsafe {
+            aether_edge_capture_lock_pointer(
+                ec,
+                cb_ctx.ctx,
+                relative_motion_trampoline,
+                user_data,
+            )
+        };
+        info!("WaylandCapture: lock_pointer request result = {lock_ok}");
+
+        let (phase, effects) = {
+            let st = cb_ctx.state.lock().unwrap();
+            step_capture(st.phase, CaptureSignal::EdgeEnter { lock_ok })
+        };
+        if !effects.send_enter {
             if !lock_ok {
                 warn!("WaylandCapture: failed to lock pointer on Enter — not marking captured");
-                None
-            } else {
-                // Pick the target monitor using the crossed edge's direction
-                // (see monitor_at_edge doc comment for the current
-                // virtual-desktop-edge-level precision limitation).
-                let target_idx = layout.monitor_at_edge(edge);
-
-                let (cx, cy) = layout.monitor_center(target_idx).unwrap_or((0.0, 0.0));
-
-                // Mark captured and record the warp center so
-                // relative_motion_trampoline can compute deltas and
-                // track last-known position from here.
-                let mut cap_state = cb_ctx.state.lock().unwrap();
-                cap_state.entered = true;
-                cap_state.warp_x = cx;
-                cap_state.warp_y = cy;
-                cap_state.last_x = cx as i32;
-                cap_state.last_y = cy as i32;
-                drop(cap_state);
-
-                // Wire semantics (see the client's enter_at): x = how far
-                // along the crossed edge, 0..=10000; y = the host edge that
-                // was crossed, 0=Right 1=Left 2=Top 3=Bottom (the C edge
-                // ids are 0=top 1=bottom 2=left 3=right). host_w/h = size
-                // of the crossed monitor, for motion scaling.
-                let mut frac = 0.5f64;
-                unsafe { aether_edge_capture_enter_fraction(ec, &mut frac) };
-                let wire_edge = match edge {
-                    0 => 2,
-                    1 => 3,
-                    2 => 1,
-                    _ => 0,
-                };
-                let (mon_w, mon_h) = layout
-                    .monitors
-                    .get(target_idx)
-                    .map(|m| (m.width as i32, m.height as i32))
-                    .unwrap_or((0, 0));
-                Some(CaptureEvent::Enter {
-                    x: (frac * 10_000.0).round() as i32,
-                    y: wire_edge,
-                    host_w: mon_w,
-                    host_h: mon_h,
-                })
             }
-        } else {
-            unsafe { aether_edge_capture_unlock_pointer(ec) };
-
-            // Clear captured state so motion/button/key trampolines stop
-            // forwarding events until the next successful Enter.
-            let mut cap_state = cb_ctx.state.lock().unwrap();
-            cap_state.entered = false;
-            drop(cap_state);
-
-            Some(CaptureEvent::Leave)
-        };
-
-        if let Some(event) = event {
-            let _ = cb_ctx.tx.send(event);
+            let mut st = cb_ctx.state.lock().unwrap();
+            st.phase = phase;
+            return;
         }
+
+        // Only while captured. KWin otherwise treats Meta as its
+        // own shortcut, opens the launcher, and the pointer leave
+        // that follows ends the capture before Meta-up is sent.
+        set_shortcut_inhibit(ec, cb_ctx.ctx, true);
+
+        // Build virtual desktop layout for barrier crossing detection.
+        let layout = VirtualDesktopLayout::build(cb_ctx.ctx);
+        // Pick the target monitor using the crossed edge's direction
+        // (see monitor_at_edge doc comment for the current
+        // virtual-desktop-edge-level precision limitation).
+        let target_idx = layout.monitor_at_edge(edge);
+        let (cx, cy) = layout.monitor_center(target_idx).unwrap_or((0.0, 0.0));
+
+        // Wire semantics (see the client's enter_at): x = how far
+        // along the crossed edge, 0..=10000; y = the host edge that
+        // was crossed, 0=Right 1=Left 2=Top 3=Bottom (the C edge
+        // ids are 0=top 1=bottom 2=left 3=right). host_w/h = size
+        // of the crossed monitor, for motion scaling.
+        let mut frac = 0.5f64;
+        unsafe { aether_edge_capture_enter_fraction(ec, &mut frac) };
+        let along_bp = (frac * 10_000.0).round() as i32;
+        let wire_edge = match edge {
+            0 => 2,
+            1 => 3,
+            2 => 1,
+            _ => 0,
+        };
+        let (mon_w, mon_h) = layout
+            .monitors
+            .get(target_idx)
+            .map(|m| (m.width as i32, m.height as i32))
+            .unwrap_or((0, 0));
+
+        {
+            // Mark captured and record the warp center so
+            // relative_motion_trampoline can compute deltas and
+            // track last-known position from here.
+            let mut cap_state = cb_ctx.state.lock().unwrap();
+            cap_state.phase = phase;
+            cap_state.warp_x = cx;
+            cap_state.warp_y = cy;
+            cap_state.last_x = cx as i32;
+            cap_state.last_y = cy as i32;
+            cap_state.last_along_bp = along_bp;
+        }
+
+        let _ = cb_ctx.tx.send(CaptureEvent::Enter {
+            x: along_bp,
+            y: wire_edge,
+            host_w: mon_w,
+            host_h: mon_h,
+        });
     }
 
     extern "C" fn relative_motion_trampoline(dx: f64, dy: f64, user_data: *mut c_void) {
@@ -1215,7 +1459,7 @@ mod capture {
         // Calculate delta from warp center (Deskflow-style).
         let mut cap_state = cb_ctx.state.lock().unwrap();
 
-        if cap_state.entered {
+        if cap_state.phase == ArmPhase::Captured {
             // Forward motion deltas relative to warp center.
             let _ = cb_ctx.tx.send(CaptureEvent::Motion { dx, dy });
 
@@ -1231,7 +1475,7 @@ mod capture {
 
         // Only forward button events if captured.
         let mut cap_state = cb_ctx.state.lock().unwrap();
-        if !cap_state.entered {
+        if cap_state.phase != ArmPhase::Captured {
             return; // Not captured — ignore button events.
         }
 
@@ -1253,7 +1497,7 @@ mod capture {
         let cb_ctx = unsafe { &*(user_data as *const CaptureCallbackCtx) };
 
         let mut cap_state = cb_ctx.state.lock().unwrap();
-        if !cap_state.entered {
+        if cap_state.phase != ArmPhase::Captured {
             return;
         }
         let (rx, ry) = cap_state.scroll_remainder;
@@ -1271,7 +1515,7 @@ mod capture {
 
         // Only forward key events if captured.
         let mut cap_state = cb_ctx.state.lock().unwrap();
-        if !cap_state.entered {
+        if cap_state.phase != ArmPhase::Captured {
             return; // Not captured — ignore key events.
         }
 
@@ -1421,6 +1665,12 @@ mod capture {
                     init_primer_device();
                 }
 
+                if unsafe { aether_wayland_has_keyboard_shortcuts_inhibit(ctx) } {
+                    info!("compositor advertised zwp_keyboard_shortcuts_inhibit_manager_v1");
+                } else {
+                    warn!("compositor did not advertise zwp_keyboard_shortcuts_inhibit_manager_v1; host keyboard shortcuts stay active during capture");
+                }
+
                 let layout = VirtualDesktopLayout::build(ctx);
                 for m in &layout.monitors {
                     info!(
@@ -1498,6 +1748,13 @@ mod capture {
                     })
                     .unwrap_or(0);
 
+                unsafe {
+                    aether_edge_capture_set_lost_callback(
+                        ec,
+                        capture_lost_trampoline,
+                        cb_ctx_ptr,
+                    );
+                }
                 let ok = unsafe {
                     aether_edge_capture_start(
                         ec,
@@ -1543,6 +1800,14 @@ mod capture {
                 let _ = ctx_addr_tx.send(Some(cb_ctx_ptr as usize));
                 info!("WaylandCapture: edge-capture surface active, dispatching events");
 
+                let edge_ec = ecs[configured_edge_id as usize];
+                let mut output_epoch = unsafe { aether_wayland_output_epoch(ctx) };
+                // Allow the first re-arm immediately. A failed attempt (the
+                // locker is still up and closes the new surface) waits
+                // REARM_BACKOFF before trying again.
+                let mut last_rearm_attempt = std::time::Instant::now() - REARM_BACKOFF;
+                let mut logged_rearm_failure = false;
+
                 // Dispatch loop.
                 while running.load(Ordering::SeqCst) {
                     let along_bp = release_request.swap(NO_RELEASE, Ordering::SeqCst);
@@ -1551,11 +1816,83 @@ mod capture {
                         // the pointer and put it back on our capture edge.
                         let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
                         unsafe {
-                            aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
+                            set_shortcut_inhibit(edge_ec, ctx, false);
+                            aether_edge_capture_release_at(edge_ec, ctx, frac);
                         }
-                        cb_ctx.state.lock().unwrap().entered = false;
+                        {
+                            let mut st = cb_ctx.state.lock().unwrap();
+                            let (phase, _) = step_capture(st.phase, CaptureSignal::PeerRelease);
+                            st.phase = phase;
+                        }
                         info!(along_bp, "released pointer back to the local desktop");
                     }
+
+                    let epoch = unsafe { aether_wayland_output_epoch(ctx) };
+                    if epoch != output_epoch {
+                        output_epoch = epoch;
+                        let release_at_bp;
+                        let effects;
+                        {
+                            let mut st = cb_ctx.state.lock().unwrap();
+                            release_at_bp = st.last_along_bp;
+                            let (phase, step) = step_capture(st.phase, CaptureSignal::OutputChanged);
+                            st.phase = phase;
+                            if step.rearm {
+                                st.rearm_needed = true;
+                            }
+                            effects = step;
+                        }
+                        if effects.rearm {
+                            info!("output layout changed; re-arming edge strip");
+                        }
+                        apply_uncapture(&cb_ctx, edge_ec, effects, release_at_bp);
+                    }
+
+                    let (needs_rearm, still_captured) = {
+                        let st = cb_ctx.state.lock().unwrap();
+                        (
+                            st.rearm_needed || unsafe { aether_edge_capture_strip_closed(edge_ec) },
+                            st.phase == ArmPhase::Captured,
+                        )
+                    };
+                    if needs_rearm && last_rearm_attempt.elapsed() >= REARM_BACKOFF {
+                        if still_captured {
+                            let release_at_bp;
+                            let effects;
+                            {
+                                let mut st = cb_ctx.state.lock().unwrap();
+                                release_at_bp = st.last_along_bp;
+                                let (phase, step) = step_capture(st.phase, CaptureSignal::LayerClosed);
+                                st.phase = phase;
+                                if step.rearm {
+                                    st.rearm_needed = true;
+                                }
+                                effects = step;
+                            }
+                            apply_uncapture(&cb_ctx, edge_ec, effects, release_at_bp);
+                        }
+                        last_rearm_attempt = std::time::Instant::now();
+                        let pinned = output_id_for_edge(ctx, configured_edge_id as i32);
+                        let ok = unsafe { aether_edge_capture_rearm(edge_ec, ctx, pinned) };
+                        let closed = unsafe { aether_edge_capture_strip_closed(edge_ec) };
+                        let mut st = cb_ctx.state.lock().unwrap();
+                        if ok && !closed {
+                            let (phase, _) = step_capture(st.phase, CaptureSignal::Rearmed);
+                            st.phase = phase;
+                            st.rearm_needed = false;
+                            logged_rearm_failure = false;
+                            last_rearm_attempt = std::time::Instant::now() - REARM_BACKOFF;
+                            info!("edge strip re-armed");
+                        } else {
+                            st.rearm_needed = true;
+                            st.phase = ArmPhase::Disarmed;
+                            if !logged_rearm_failure {
+                                logged_rearm_failure = true;
+                                warn!("edge strip was closed again while re-arming; retrying");
+                            }
+                        }
+                    }
+
                     // Short timeout so a release request is picked up promptly.
                     let ret = unsafe { aether_wayland_dispatch_timeout(ctx, 25) };
                     if ret < 0 {
@@ -1563,9 +1900,23 @@ mod capture {
                     }
                 }
 
+                // A release stored as the thread exits (the session ending
+                // while the pointer is still captured) has to land before
+                // the surface is destroyed, or the cursor stays on the strip.
+                let along_bp = release_request.swap(NO_RELEASE, Ordering::SeqCst);
+                if along_bp != NO_RELEASE {
+                    let frac = (along_bp as f64 / 10_000.0).clamp(0.0, 1.0);
+                    unsafe {
+                        set_shortcut_inhibit(ecs[configured_edge_id as usize], ctx, false);
+                        aether_edge_capture_release_at(ecs[configured_edge_id as usize], ctx, frac);
+                    }
+                    info!(along_bp, "released pointer back to the local desktop");
+                }
+
                 // Cleanup.
                 for &ec in &ecs {
                     unsafe {
+                        set_shortcut_inhibit(ec, ctx, false);
                         aether_edge_capture_unlock_pointer(ec);
                         aether_edge_capture_destroy(ec);
                     }
@@ -1619,6 +1970,139 @@ mod capture {
         async fn release(&self, along_bp: i32) -> Result<()> {
             self.release_request.store(along_bp.clamp(0, 10_000), Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod arm_tests {
+        use super::{step_capture, ArmEffects, ArmPhase, CaptureSignal};
+
+        fn apply(phase: &mut ArmPhase, signal: CaptureSignal) -> ArmEffects {
+            let (next, effects) = step_capture(*phase, signal);
+            *phase = next;
+            effects
+        }
+
+        #[test]
+        fn screen_lock_leave_then_close_sends_one_leave_and_rearms() {
+            // The incident: pointer leave (inhibitor dropped, Leave sent)
+            // and then the layer surface is closed. Leave once, log the
+            // release, recreate the strip, and the next crossing captures.
+            let mut phase = ArmPhase::Armed;
+            let enter = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            assert!(enter.send_enter);
+            assert_eq!(phase, ArmPhase::Captured);
+
+            let leave = apply(&mut phase, CaptureSignal::EdgeLeave);
+            assert!(leave.send_leave && leave.log_release && !leave.rearm);
+            assert_eq!(phase, ArmPhase::Armed);
+
+            let closed = apply(&mut phase, CaptureSignal::LayerClosed);
+            assert!(!closed.send_leave && !closed.log_release && closed.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+
+            // Locker still up: the new surface is closed too. No second Leave.
+            let closed_again = apply(&mut phase, CaptureSignal::LayerClosed);
+            assert!(!closed_again.send_leave && closed_again.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+
+            let rearmed = apply(&mut phase, CaptureSignal::Rearmed);
+            assert!(!rearmed.send_enter && !rearmed.send_leave && !rearmed.rearm);
+            assert_eq!(phase, ArmPhase::Armed);
+            let again = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            assert!(again.send_enter);
+            assert_eq!(phase, ArmPhase::Captured);
+        }
+
+        #[test]
+        fn layer_closed_while_captured_leaves_once_and_rearms() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let closed = apply(&mut phase, CaptureSignal::LayerClosed);
+            assert!(closed.send_leave && closed.log_release && closed.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+            let leave = apply(&mut phase, CaptureSignal::EdgeLeave);
+            assert!(!leave.send_leave && !leave.log_release);
+            assert_eq!(phase, ArmPhase::Disarmed);
+        }
+
+        #[test]
+        fn oneshot_unlock_keeps_capture() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let hiccup = apply(&mut phase, CaptureSignal::LockDropped { relocked: true });
+            assert!(!hiccup.send_leave && !hiccup.log_release && !hiccup.rearm);
+            assert_eq!(phase, ArmPhase::Captured);
+        }
+
+        #[test]
+        fn unlock_that_cannot_relock_returns_to_armed() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let lost = apply(&mut phase, CaptureSignal::LockDropped { relocked: false });
+            assert!(lost.send_leave && lost.log_release && !lost.rearm);
+            assert_eq!(phase, ArmPhase::Armed);
+            let again = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            assert!(again.send_enter);
+        }
+
+        #[test]
+        fn inhibitor_inactive_then_close_leaves_once() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let inactive = apply(&mut phase, CaptureSignal::InhibitorInactive);
+            assert!(inactive.send_leave && inactive.log_release && !inactive.rearm);
+            assert_eq!(phase, ArmPhase::Armed);
+            let closed = apply(&mut phase, CaptureSignal::LayerClosed);
+            assert!(!closed.send_leave && closed.rearm);
+        }
+
+        #[test]
+        fn output_change_while_captured_leaves_and_rearms() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let changed = apply(&mut phase, CaptureSignal::OutputChanged);
+            assert!(changed.send_leave && changed.log_release && changed.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+            apply(&mut phase, CaptureSignal::Rearmed);
+            assert_eq!(phase, ArmPhase::Armed);
+        }
+
+        #[test]
+        fn output_change_while_idle_rearms_without_leave() {
+            let mut phase = ArmPhase::Armed;
+            let changed = apply(&mut phase, CaptureSignal::OutputChanged);
+            assert!(!changed.send_leave && !changed.log_release && changed.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+        }
+
+        #[test]
+        fn peer_release_then_edge_leave_does_not_send_leave() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let release = apply(&mut phase, CaptureSignal::PeerRelease);
+            assert!(!release.send_leave && release.log_release);
+            assert_eq!(phase, ArmPhase::Armed);
+            let leave = apply(&mut phase, CaptureSignal::EdgeLeave);
+            assert!(!leave.send_leave && !leave.log_release);
+        }
+
+        #[test]
+        fn failed_lock_does_not_capture_and_leave_is_quiet() {
+            let mut phase = ArmPhase::Armed;
+            let enter = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: false });
+            assert!(!enter.send_enter && !enter.send_leave);
+            assert_eq!(phase, ArmPhase::Armed);
+            let leave = apply(&mut phase, CaptureSignal::EdgeLeave);
+            assert!(!leave.send_leave && !leave.log_release);
+        }
+
+        #[test]
+        fn enter_while_disarmed_does_not_capture() {
+            let mut phase = ArmPhase::Disarmed;
+            let enter = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            assert!(!enter.send_enter);
+            assert_eq!(phase, ArmPhase::Disarmed);
         }
     }
 

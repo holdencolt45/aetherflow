@@ -18,6 +18,7 @@
 #include "protocol-edc-client.h"
 #include "protocol-rp-client.h"
 #include "protocol-xo-client.h"
+#include "protocol-ksi-client.h"
 
 /* ——————————————————————————————————————————————————————— */
 /* Monitor tracking (wl_output + zxdg_output_v1)                              */
@@ -43,7 +44,16 @@ struct AetherOutputEntry {
     bool have_logical;
 
     char name[64];
+
+    /* Back-pointer so geometry events can bump ctx->output_epoch. */
+    AetherWaylandCtx *ctx;
 };
+
+static void
+bump_output_epoch(struct AetherOutputEntry *entry)
+{
+    if (entry && entry->ctx) entry->ctx->output_epoch++;
+}
 
 #define AETHER_OUTPUT_INITIAL_CAPACITY 4
 
@@ -61,6 +71,7 @@ output_entry_new(AetherWaylandCtx *ctx)
     }
     struct AetherOutputEntry *entry = calloc(1, sizeof(*entry));
     if (!entry) return NULL;
+    entry->ctx = ctx;
     ctx->outputs[ctx->output_count++] = entry;
     return entry;
 }
@@ -73,8 +84,10 @@ handle_output_geometry(void *data, struct wl_output *wl_output,
     (void)wl_output; (void)phys_w; (void)phys_h; (void)subpixel;
     (void)make; (void)model; (void)transform;
     struct AetherOutputEntry *entry = data;
+    if (entry->raw_x == x && entry->raw_y == y) return;
     entry->raw_x = x;
     entry->raw_y = y;
+    bump_output_epoch(entry);
 }
 
 static void
@@ -84,8 +97,10 @@ handle_output_mode(void *data, struct wl_output *wl_output,
     (void)wl_output; (void)refresh;
     struct AetherOutputEntry *entry = data;
     if (flags & WL_OUTPUT_MODE_CURRENT) {
+        if (entry->raw_width == width && entry->raw_height == height) return;
         entry->raw_width = width;
         entry->raw_height = height;
+        bump_output_epoch(entry);
     }
 }
 
@@ -110,9 +125,11 @@ handle_xdg_output_logical_position(void *data, struct zxdg_output_v1 *xo,
 {
     (void)xo;
     struct AetherOutputEntry *entry = data;
+    bool changed = entry->logical_x != x || entry->logical_y != y || !entry->have_logical;
     entry->logical_x = x;
     entry->logical_y = y;
     entry->have_logical = true;
+    if (changed) bump_output_epoch(entry);
 }
 
 static void
@@ -121,9 +138,12 @@ handle_xdg_output_logical_size(void *data, struct zxdg_output_v1 *xo,
 {
     (void)xo;
     struct AetherOutputEntry *entry = data;
+    bool changed = entry->logical_width != width || entry->logical_height != height
+        || !entry->have_logical;
     entry->logical_width = width;
     entry->logical_height = height;
     entry->have_logical = true;
+    if (changed) bump_output_epoch(entry);
 }
 
 static void
@@ -135,10 +155,12 @@ handle_xdg_output_name(void *data, struct zxdg_output_v1 *xo, const char *name)
 {
     (void)xo;
     struct AetherOutputEntry *entry = data;
-    if (name) {
-        strncpy(entry->name, name, sizeof(entry->name) - 1);
-        entry->name[sizeof(entry->name) - 1] = '\0';
-    }
+    if (!name) return;
+    char buf[sizeof(entry->name)];
+    snprintf(buf, sizeof(buf), "%s", name);
+    if (strcmp(entry->name, buf) == 0) return;
+    memcpy(entry->name, buf, sizeof(buf));
+    bump_output_epoch(entry);
 }
 
 static void
@@ -205,6 +227,9 @@ static void registry_global(void *data, struct wl_registry *registry,
         uint32_t bind_version = version < 3 ? version : 3;
         ctx->xdg_output_mgr = wl_registry_bind(registry, name,
             &zxdg_output_manager_v1_interface, bind_version);
+    } else if (strcmp(interface, "zwp_keyboard_shortcuts_inhibit_manager_v1") == 0 && version >= 1) {
+        ctx->shortcuts_inhibit_mgr = wl_registry_bind(registry, name,
+            &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1);
     } else if (strcmp(interface, "wl_output") == 0) {
         /* Bind at min(advertised, 3) -- version 2 adds wl_output.done,
          * version 3 doesn't change this listener's shape but is the
@@ -221,6 +246,7 @@ static void registry_global(void *data, struct wl_registry *registry,
              * geometry too; aether_wayland_connect()'s second pass only
              * covers outputs that existed at startup. */
             attach_xdg_output(ctx, entry);
+            ctx->output_epoch++;
         }
     }
 }
@@ -239,6 +265,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
         struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->global_name != name)
             continue;
+        ctx->output_epoch++;
         if (entry->xdg_output)
             zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output)
@@ -350,6 +377,11 @@ bool aether_wayland_has_xdg_output(const AetherWaylandCtx *ctx)
     return ctx && ctx->xdg_output_mgr != NULL;
 }
 
+bool aether_wayland_has_keyboard_shortcuts_inhibit(const AetherWaylandCtx *ctx)
+{
+    return ctx && ctx->shortcuts_inhibit_mgr != NULL;
+}
+
 int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,
     struct AetherMonitorInfo *out, int max_monitors)
 {
@@ -429,4 +461,10 @@ aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id)
         if (ctx->outputs[i]->global_name == id) return ctx->outputs[i]->output;
     }
     return NULL;
+}
+
+uint32_t
+aether_wayland_output_epoch(const AetherWaylandCtx *ctx)
+{
+    return ctx ? ctx->output_epoch : 0;
 }

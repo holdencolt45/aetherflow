@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod codec;
 pub mod crypto;
+pub mod liveness;
 pub mod network;
 pub mod pairing;
 pub mod session;

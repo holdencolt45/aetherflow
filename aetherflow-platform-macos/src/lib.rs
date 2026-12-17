@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
 
+mod display_wake;
+mod modifiers;
+
 // ============================================================================
 // ENTRY GEOMETRY — platform-independent so it is testable off a Mac
 // ============================================================================
@@ -45,6 +48,32 @@ use tracing::warn;
 /// 0=Right, 1=Left, 2=Top, 3=Bottom on the *host*.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) use aetherflow_platform::entry;
+
+/// Convert one wire scroll event into macOS pixel-scroll units.
+///
+/// The wire is pixel-like on every host that sends scroll: positive `dy`
+/// is down, positive `dx` is right, about 15 per wheel notch. macOS pixel
+/// scroll is the opposite on the vertical axis (positive is up) and the
+/// same on the horizontal (positive is right). `invert` flips both axes
+/// after that conversion. Whole pixels are returned; the fractional part
+/// stays in the remainders so a scale that is not an integer still adds up.
+pub(crate) fn macos_scroll_pixels(
+    dx: i32,
+    dy: i32,
+    scale: f64,
+    invert: bool,
+    rem_x: f64,
+    rem_y: f64,
+) -> (i32, i32, f64, f64) {
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let sign = if invert { -1.0 } else { 1.0 };
+    let sx = dx as f64 * scale * sign + rem_x;
+    // Negate vertical: wire-down becomes the negative pixel delta macOS
+    // treats as down.
+    let sy = -(dy as f64) * scale * sign + rem_y;
+    let (ox, oy) = (sx.trunc(), sy.trunc());
+    (ox as i32, oy as i32, sx - ox, sy - oy)
+}
 
 // ============================================================================
 // INJECTION MODULE
@@ -65,7 +94,7 @@ pub fn detected_keyboards() -> Vec<aetherflow_platform::keyboards::Detected> {
 mod mac {
     use super::*;
     use core_graphics::event::{
-        CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit,
+        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
@@ -117,6 +146,41 @@ mod mac {
             .collect())
     }
 
+    /// Active (drawable) count, then online count. Online includes a
+    /// display whose panel is asleep; active does not.
+    fn display_counts() -> (usize, usize) {
+        use core_graphics::display::CGDisplay;
+        let active = CGDisplay::active_displays().map(|ids| ids.len()).unwrap_or(0);
+        let online = unsafe {
+            let mut count = 0u32;
+            let rc = CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count);
+            if rc == 0 { count as usize } else { 0 }
+        };
+        (active, online)
+    }
+
+    /// Tell powerd the user is here, which turns a sleeping panel back on.
+    /// The assertion id is reused so repeated calls during the wait count
+    /// as one stretch of activity. The system drops it on its own.
+    fn declare_user_activity() {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        static ID: AtomicU32 = AtomicU32::new(0);
+        static WARNED: AtomicBool = AtomicBool::new(false);
+
+        let name = CFString::new("AetherFlow crossed onto this Mac");
+        let mut id = ID.load(Ordering::Relaxed);
+        // kIOPMUserActiveLocal. Remote activity does not wake the panel.
+        let kr = unsafe { IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef().cast(), 0, &mut id) };
+        if kr == 0 {
+            ID.store(id, Ordering::Relaxed);
+        } else if !WARNED.swap(true, Ordering::Relaxed) {
+            warn!("could not wake the display (IOReturn {kr})");
+        }
+    }
+
     /// Moves the cursor to `target`. `dx`/`dy` fill the relative-motion
     /// fields, matching what a genuine HID mouse-moved event carries --
     /// some apps (games, drawing tools) read these instead of / in
@@ -151,6 +215,15 @@ mod mac {
         fn IOObjectRelease(object: u32) -> i32;
         fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
         fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+        /// Wakes the display. `user_type` 0 is `kIOPMUserActiveLocal`.
+        fn IOPMAssertionDeclareUserActivity(
+            assertion_name: *const std::ffi::c_void,
+            user_type: u32,
+            assertion_id: *mut u32,
+        ) -> i32;
+    }
+    extern "C" {
+        fn CGGetOnlineDisplayList(max_displays: u32, online: *mut u32, count: *mut u32) -> i32;
     }
     extern "C" {
         static mach_task_self_: u32;
@@ -231,33 +304,27 @@ mod mac {
 
     pub(super) fn post_scroll(dx: i32, dy: i32) -> Result<()> {
         let source = event_source()?;
-        // CGEventCreateScrollWheelEvent2's wheel1 is vertical, wheel2 is
-        // horizontal -- matches Apple's documented ordering.
-        let event = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, dy, dx, 0)
+        // Pixel units. The wire value is already pixels (about 15 per
+        // notch). Posting that number as lines made one notch 15 lines.
+        // wheel1 is vertical, wheel2 is horizontal.
+        let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 2, dy, dx, 0)
             .map_err(|_| anyhow::anyhow!("failed to create scroll CGEvent"))?;
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
 
-    /// Delegates to the canonical HID usage -> macOS virtual keycode table
-    /// in `aetherflow_platform::keycodes` (kept there so the inject and
-    /// capture directions can never silently drift apart from each other,
-    /// and so Wayland/Windows share the exact same HID usage numbering).
-    fn hid_usage_to_macos_keycode(hid_usage: u32) -> Option<u16> {
-        aetherflow_platform::keycodes::hid_to_macos(hid_usage)
-    }
-
-    pub(super) fn post_key(hid_usage: u32, state: KeyState) -> Result<()> {
-        let keycode = hid_usage_to_macos_keycode(hid_usage).ok_or_else(|| {
-            anyhow::anyhow!(
-                "no macOS virtual-keycode mapping for HID usage 0x{hid_usage:02x} -- \
-                 only a common subset (letters, digits, whitespace/control, arrows, \
-                 modifiers, F1-F12) is mapped so far"
-            )
-        })?;
+    /// Post one planned key. Modifier keys are `FlagsChanged` with the
+    /// flags of whatever is held after this change. Other keys are ordinary
+    /// key-down/up events carrying those same flags, which is what makes
+    /// Command+C a copy instead of the letter c.
+    fn post_plan(plan: &crate::modifiers::KeyPlan) -> Result<()> {
         let source = event_source()?;
-        let event = CGEvent::new_keyboard_event(source, keycode, matches!(state, KeyState::Pressed))
+        let event = CGEvent::new_keyboard_event(source, plan.keycode, plan.down)
             .map_err(|_| anyhow::anyhow!("failed to create keyboard CGEvent"))?;
+        if plan.flags_changed {
+            event.set_type(CGEventType::FlagsChanged);
+        }
+        event.set_flags(CGEventFlags::from_bits_retain(plan.flags));
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -270,29 +337,120 @@ mod mac {
     /// `release_all()`, alongside the entry edge being watched for a
     /// return and the motion scale set on entry.
     pub(super) struct Client {
+        /// Non-modifier keys currently down. Modifiers live in `mods`.
         keys: HashSet<u32>,
         buttons: HashSet<MouseButton>,
+        mods: crate::modifiers::HeldMods,
+        /// When set, Ctrl is injected as Command and Super/Win as Control.
+        ctrl_as_cmd: bool,
         entry: Option<crate::entry::EntryTrack>,
+        /// Motion factor from settings. 1.0 is 1:1 with the host.
+        pointer_scale: f64,
         scale: f64,
         rem_x: f64,
         rem_y: f64,
+        scroll_scale: f64,
+        invert_scroll: bool,
+        scroll_rem_x: f64,
+        scroll_rem_y: f64,
         return_tx: mpsc::UnboundedSender<i32>,
+        /// The display had to be woken for this entry. The next real input
+        /// declares activity again, in case the panel is still coming on.
+        wake_next_input: bool,
     }
 
     impl Client {
-        pub(super) fn new(return_tx: mpsc::UnboundedSender<i32>) -> Self {
+        pub(super) fn new(
+            return_tx: mpsc::UnboundedSender<i32>,
+            pointer_scale: f64,
+            scroll_scale: f64,
+            invert_scroll: bool,
+            ctrl_as_cmd: bool,
+        ) -> Self {
             Self {
                 keys: HashSet::new(),
                 buttons: HashSet::new(),
+                mods: crate::modifiers::HeldMods::new(caps_lock().unwrap_or(false)),
+                ctrl_as_cmd,
                 entry: None,
-                scale: 1.0,
+                pointer_scale,
+                scale: pointer_scale,
                 rem_x: 0.0,
                 rem_y: 0.0,
+                scroll_scale,
+                invert_scroll,
+                scroll_rem_x: 0.0,
+                scroll_rem_y: 0.0,
                 return_tx,
+                wake_next_input: false,
+            }
+        }
+
+        /// Wake a sleeping panel, wait until a display is drawable, then
+        /// place the cursor. If that does not happen inside the budget,
+        /// tell the host to take the pointer back.
+        pub(super) async fn enter_when_display_ready(
+            &mut self,
+            along_bp: i32,
+            host_edge: i32,
+            host_w: i32,
+            host_h: i32,
+        ) -> Result<()> {
+            use crate::display_wake::{
+                entry_display_decision, EntryDisplayDecision, DISPLAY_WAKE_BUDGET, DISPLAY_WAKE_POLL,
+            };
+
+            let started = std::time::Instant::now();
+            let mut had_to_wait = false;
+            declare_user_activity();
+            loop {
+                let (active, online) = display_counts();
+                match entry_display_decision(active, online, started.elapsed(), DISPLAY_WAKE_BUDGET) {
+                    EntryDisplayDecision::Place => break,
+                    EntryDisplayDecision::ReturnControl => {
+                        warn!(
+                            active,
+                            online,
+                            waited_ms = started.elapsed().as_millis(),
+                            "no display for entry; returning control"
+                        );
+                        let _ = self.return_tx.send(along_bp);
+                        return Ok(());
+                    }
+                    EntryDisplayDecision::WakeAndWait => {
+                        had_to_wait = true;
+                        declare_user_activity();
+                        tokio::time::sleep(DISPLAY_WAKE_POLL).await;
+                    }
+                }
+            }
+            if had_to_wait {
+                info!(waited_ms = started.elapsed().as_millis(), "display woke for entry");
+                self.wake_next_input = true;
+            }
+            if let Err(e) = self.enter_at(along_bp, host_edge, host_w, host_h) {
+                warn!("enter_at failed: {e}; returning control");
+                let _ = self.return_tx.send(along_bp);
+            }
+            Ok(())
+        }
+
+        fn poke_display(&mut self, cmd: &InjectCmd) {
+            let input = matches!(
+                cmd,
+                InjectCmd::MoveRel { .. }
+                    | InjectCmd::MouseButton { .. }
+                    | InjectCmd::Scroll { .. }
+                    | InjectCmd::Key { .. }
+            );
+            if input && self.wake_next_input {
+                self.wake_next_input = false;
+                declare_user_activity();
             }
         }
 
         pub(super) fn handle(&mut self, cmd: &InjectCmd) -> Result<()> {
+            self.poke_display(cmd);
             match *cmd {
                 InjectCmd::MoveRel { dx, dy } => self.move_rel(dx, dy),
                 InjectCmd::MouseButton { button, state } => {
@@ -304,21 +462,39 @@ mod mac {
                     }
                     Ok(())
                 }
-                InjectCmd::Scroll { dx, dy } => post_scroll(dx, dy),
+                InjectCmd::Scroll { dx, dy } => self.scroll(dx, dy),
                 InjectCmd::Key { hid_usage: HID_CAPS_LOCK, state } => {
                     // The posted key would not change the lock. Hosts that
                     // also send Modifiers follow up with the absolute state.
                     if matches!(state, KeyState::Pressed) {
                         set_caps_lock(!caps_lock()?)?;
                     }
+                    self.sync_caps()?;
                     Ok(())
                 }
                 InjectCmd::Key { hid_usage, state } => {
-                    post_key(hid_usage, state)?;
-                    if matches!(state, KeyState::Pressed) {
-                        self.keys.insert(hid_usage);
-                    } else {
-                        self.keys.remove(&hid_usage);
+                    let down = matches!(state, KeyState::Pressed);
+                    let (plan, next) = crate::modifiers::plan_key(
+                        &self.mods,
+                        hid_usage,
+                        down,
+                        self.ctrl_as_cmd,
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no macOS virtual-keycode mapping for HID usage 0x{hid_usage:02x} -- \
+                             only a common subset (letters, digits, whitespace/control, arrows, \
+                             modifiers, F1-F12) is mapped so far"
+                        )
+                    })?;
+                    post_plan(&plan)?;
+                    self.mods = next;
+                    if !plan.flags_changed {
+                        if down {
+                            self.keys.insert(hid_usage);
+                        } else {
+                            self.keys.remove(&hid_usage);
+                        }
                     }
                     Ok(())
                 }
@@ -334,14 +510,33 @@ mod mac {
                     if caps_lock()? != on {
                         set_caps_lock(on)?;
                     }
+                    self.sync_caps()?;
                     Ok(())
                 }
             }
         }
 
+        /// Mirror the HID lock into the flags later keys carry. A lock that
+        /// did not change posts nothing.
+        fn sync_caps(&mut self) -> Result<()> {
+            let on = caps_lock()?;
+            if let Some((plan, next)) = crate::modifiers::sync_caps(&self.mods, on) {
+                post_plan(&plan)?;
+                self.mods = next;
+            }
+            Ok(())
+        }
+
         fn release_held(&mut self) {
+            for plan in crate::modifiers::release_modifiers(&mut self.mods) {
+                let _ = post_plan(&plan);
+            }
             for k in self.keys.drain() {
-                let _ = post_key(k, KeyState::Released);
+                if let Some((plan, _)) =
+                    crate::modifiers::plan_key(&self.mods, k, false, self.ctrl_as_cmd)
+                {
+                    let _ = post_plan(&plan);
+                }
             }
             for b in self.buttons.drain() {
                 let _ = post_mouse_button(b, MouseButtonState::Released);
@@ -371,15 +566,37 @@ mod mac {
             post_move_to(target, ox as i32, oy as i32, self.buttons.iter().next().copied())
         }
 
+        fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+            let (px, py, rx, ry) = super::macos_scroll_pixels(
+                dx,
+                dy,
+                self.scroll_scale,
+                self.invert_scroll,
+                self.scroll_rem_x,
+                self.scroll_rem_y,
+            );
+            self.scroll_rem_x = rx;
+            self.scroll_rem_y = ry;
+            if px == 0 && py == 0 {
+                return Ok(());
+            }
+            post_scroll(px, py)
+        }
+
         fn enter_at(&mut self, along_bp: i32, host_edge: i32, host_w: i32, host_h: i32) -> Result<()> {
             let displays = displays()?;
             let display = crate::entry::entry_display(&displays, host_edge)
                 .ok_or_else(|| anyhow::anyhow!("no displays to place the entry cursor on"))?;
             let bounds = crate::entry::bounding_box(&displays).expect("displays is non-empty");
             let (x, y) = crate::entry::entry_point(display, along_bp, host_edge);
-            self.scale = crate::entry::motion_scale(display, host_edge, host_w, host_h);
+            // Configured speed, not the edge-length ratio. 1.0 matches the
+            // host pixel for pixel. That ratio (client edge / host edge)
+            // made a 1080p Mac half speed against a 4K host.
+            self.scale = self.pointer_scale;
             self.rem_x = 0.0;
             self.rem_y = 0.0;
+            self.scroll_rem_x = 0.0;
+            self.scroll_rem_y = 0.0;
             self.entry = Some(crate::entry::EntryTrack { host_edge, display, bounds });
             post_move_to(CGPoint::new(x, y), 0, 0, None)?;
             info!(x, y, along_bp, host_edge, host_w, host_h, scale = self.scale, "warped pointer to entry edge");
@@ -407,19 +624,51 @@ pub struct MacOSInjector {
 
 impl MacOSInjector {
     pub fn new() -> Self {
+        Self::with_motion(1.0, 1.0, false, false)
+    }
+
+    /// `pointer_scale` replaces edge-length motion scaling. 1.0 is 1:1
+    /// with the host. `scroll_scale` multiplies wire scroll pixels.
+    /// `invert_scroll` flips the direction after the macOS sign conversion.
+    /// `ctrl_as_cmd` swaps Ctrl and Command. The default leaves Ctrl as
+    /// Control and Super/Win/Meta as Command.
+    pub fn with_motion(
+        pointer_scale: f64,
+        scroll_scale: f64,
+        invert_scroll: bool,
+        ctrl_as_cmd: bool,
+    ) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<InjectCmd>();
         let (return_tx, return_rx) = mpsc::unbounded_channel::<i32>();
 
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
-            let mut client = mac::Client::new(return_tx);
+            let mut client = mac::Client::new(
+                return_tx,
+                pointer_scale,
+                scroll_scale,
+                invert_scroll,
+                ctrl_as_cmd,
+            );
             #[cfg(not(target_os = "macos"))]
-            drop(return_tx);
+            {
+                drop(return_tx);
+                let _ = (pointer_scale, scroll_scale, invert_scroll, ctrl_as_cmd);
+            }
 
             while let Some(cmd) = cmd_rx.recv().await {
                 #[cfg(target_os = "macos")]
-                if let Err(e) = client.handle(&cmd) {
-                    warn!("MacOSInjector: {e}");
+                {
+                    let result = if let InjectCmd::EnterAt { along_bp, host_edge, host_w, host_h } = cmd {
+                        client
+                            .enter_when_display_ready(along_bp, host_edge, host_w, host_h)
+                            .await
+                    } else {
+                        client.handle(&cmd)
+                    };
+                    if let Err(e) = result {
+                        warn!("MacOSInjector: {e}");
+                    }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
@@ -2530,5 +2779,45 @@ impl Clipboard for MacOSClipboard {
             let _ = (mime, data);
             anyhow::bail!("MacOSClipboard::write not available on a non-macOS host")
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::macos_scroll_pixels;
+
+    #[test]
+    fn one_notch_down_is_fifteen_pixels_down() {
+        // Wire +15 is one notch down. macOS positive pixel scroll is up.
+        let (x, y, rx, ry) = macos_scroll_pixels(0, 15, 1.0, false, 0.0, 0.0);
+        assert_eq!((x, y, rx, ry), (0, -15, 0.0, 0.0));
+    }
+
+    #[test]
+    fn one_notch_up_and_right_keep_their_signs() {
+        let (x, y, rx, ry) = macos_scroll_pixels(15, -15, 1.0, false, 0.0, 0.0);
+        assert_eq!((x, y, rx, ry), (15, 15, 0.0, 0.0));
+    }
+
+    #[test]
+    fn invert_flips_the_corrected_direction() {
+        let (x, y, _, _) = macos_scroll_pixels(15, 15, 1.0, true, 0.0, 0.0);
+        assert_eq!((x, y), (-15, 15));
+    }
+
+    #[test]
+    fn fractional_scale_keeps_a_remainder() {
+        let (x, y, rx, ry) = macos_scroll_pixels(0, 15, 0.5, false, 0.0, 0.0);
+        assert_eq!((x, y), (0, -7));
+        assert_eq!(ry, -0.5);
+        assert_eq!(rx, 0.0);
+        let (x2, y2, rx2, ry2) = macos_scroll_pixels(0, 15, 0.5, false, rx, ry);
+        assert_eq!((x2, y2, rx2, ry2), (0, -8, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_non_finite_scale_is_treated_as_one() {
+        let (x, y, _, _) = macos_scroll_pixels(0, 15, f64::NAN, false, 0.0, 0.0);
+        assert_eq!((x, y), (0, -15));
     }
 }
